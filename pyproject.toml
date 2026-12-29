@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dk-series"
+dynamic = ["version"]
+description = "dK-series: a family of reference models (randomization methods) for unweighted graphs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Kazuki Nakajima" }]
+dependencies = ["numpy", "numba"]
+
+[project.optional-dependencies]
+networkx = ["networkx"]
+igraph = ["igraph"]
+test = ["pytest>=7", "networkx", "igraph"]
+
+[project.urls]
+Repository = "https://github.com/kazuibasou/dk-series"
+
+[tool.setuptools]
+packages = ["dk_series"]
+
+[tool.setuptools.dynamic]
+version = { attr = "dk_series.__version__" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
