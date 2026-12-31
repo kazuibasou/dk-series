@@ -2,10 +2,11 @@
 Randomization algorithms of the dK-series.
 
 The swap-based mixing for d = 1 and d = 2 (simple graphs) and the rewiring
-toward the target c(k) for d = 1.5 and d = 2.5 use the Numba kernels of
-_numba_core. Everything else, including the exact samplers for d = 1 and
-d = 2 and the multigraph versions for simple=False, runs in Python and
-NumPy.
+toward a target clustering statistic, the degree-dependent clustering
+coefficient c(k) for d = 1.5 and d = 2.5 and the average clustering
+coefficient for d = 2.1, use the Numba kernels of _numba_core. Everything
+else, including the exact samplers for d = 1 and d = 2 and the multigraph
+versions for simple=False, runs in Python and NumPy.
 """
 import math
 from fractions import Fraction
@@ -13,7 +14,7 @@ from fractions import Fraction
 import numpy as np
 
 from ._numba_core import (
-    triangles_per_class, mixing_loop, rewiring_loop_d15, rewiring_loop_d25,
+    triangles_per_class, mixing_loop, rewiring_loop_d15, rewiring_loop_d21, rewiring_loop_d25,
     DRAW_CAP_FACTOR, T0_PROPOSALS,
     STATUS_MAX_ATTEMPTS, STATUS_TOLERANCE, STATUS_NO_PAIR, STATUS_MAX_DRAWS,
     METHOD_GREEDY, METHOD_STRICT, METHOD_ANNEALING,
@@ -1196,9 +1197,10 @@ _MAX_COUNT = (2**63 - 1) // DRAW_CAP_FACTOR - T0_PROPOSALS
 
 def _distance(dist, norm):
     """
-    Return D = dist / norm, the normalized L1 distance between c(k) and its
-    target (see _rewire). If norm == 0 (the target has no triangles), D is
-    0.0 when dist == 0 and inf otherwise.
+    Return D = dist / norm, the distance between the clustering statistic of
+    a graph, c(k) or the average clustering coefficient, and its target (see
+    _rewire). If norm == 0 (the target has no triangles), D is 0.0 when
+    dist == 0 and inf otherwise.
     """
     if norm > 0:
         return float(dist / norm)
@@ -1353,30 +1355,48 @@ def randomize_d2_mixed(N, edges, degrees, rng, mixing_coeff=100, verbose=False):
 
 
 # -----------------------------------------------------------------------
-# d = 1.5 and d = 2.5: rewiring toward the c(k) of the input
+# d = 1.5, 2.1 and 2.5: rewiring toward the clustering of the input
 # -----------------------------------------------------------------------
 
 def _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_coeff,
-            jdm, label, mix_status, verbose):
+            jdm, avg_cc, label, mix_status, verbose):
     """
     Rewire start so that its degree-dependent clustering coefficient c(k)
-    approaches that of edges, and return (edges_out, info).
+    (avg_cc=0) or its average clustering coefficient (avg_cc=1) approaches
+    that of edges, and return (edges_out, info).
 
     The swaps preserve the degrees (jdm=0, rewiring_loop_d15) or the joint
-    degree matrix (jdm=1, rewiring_loop_d25) and keep the graph simple. The
-    distance to the target is D = dist / norm, where
+    degree matrix (jdm=1: rewiring_loop_d25, or rewiring_loop_d21 with
+    avg_cc=1) and keep the graph simple. Let tri[k] and tri_tgt[k] be the
+    numbers of triangles summed over the nodes of degree k in the current
+    graph and in edges (triangles_per_class), and N_k the number of nodes of
+    degree k. The distance to the target is D = dist / norm, where the sums
+    run over k >= 2 in increasing k.
+
+    With avg_cc=0 (d = 1.5 and 2.5),
 
         dist = sum over k of coeff[k] * |tri_tgt[k] - tri[k]|,
         norm = sum over k of coeff[k] * tri_tgt[k],
 
-    tri[k] and tri_tgt[k] are the numbers of triangles summed over the nodes
-    of degree k in the current graph and in edges (triangles_per_class),
-    N_k is the number of nodes of degree k, and
-    coeff[k] = 2 / (k (k - 1)) / N_k for k >= 2 with N_k > 0 (0 otherwise).
-    Since c(k) = coeff[k] * tri[k], D = sum_k |c(k) - c_in(k)| / sum_k c_in(k)
-    with c_in(k) the c(k) of edges. compare(edges, edges_out)['ddcc_l1']
-    evaluates the same expression, so it equals D of the output. If
-    norm == 0, D is 0.0 when dist == 0 and inf otherwise.
+    with coeff[k] = 2 / (k (k - 1)) / N_k for k >= 2 with N_k > 0 (0
+    otherwise). Since c(k) = coeff[k] * tri[k],
+    D = sum_k |c(k) - c_in(k)| / sum_k c_in(k) with c_in(k) the c(k) of
+    edges. compare(edges, edges_out)['ddcc_l1'] evaluates the same
+    expression, so it equals D of the output.
+
+    With avg_cc=1 (d = 2.1),
+
+        dist = |sum over k of coeff[k] * (tri_tgt[k] - tri[k])|,
+        norm = sum over k of coeff[k] * tri_tgt[k],
+
+    with coeff[k] = 2 / (k (k - 1)) for k >= 2 with N_k > 0 (0 otherwise).
+    The average clustering coefficient of a graph with N nodes is
+    c_avg = (1/N) sum_k coeff[k] * tri[k], so
+    D = |c_avg - c_avg_in| / c_avg_in with c_avg_in the c_avg of edges.
+    compare(edges, edges_out)['avg_cc_l1'] evaluates the same expression, so
+    it equals D of the output.
+
+    In both cases, if norm == 0, D is 0.0 when dist == 0 and inf otherwise.
 
     The rewiring makes at most R = floor(rewiring_coeff * M) attempts, with
     M = len(edges), and accepts swaps by the rule given by method. tol and
@@ -1393,7 +1413,8 @@ def _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_c
     N : int
         Number of nodes.
     edges : ndarray (M, 2)
-        Input graph, which gives the target c(k).
+        Input graph, which gives the target c(k) or average clustering
+        coefficient.
     degrees : ndarray (N,)
         Degree of each node, the same in edges and in start.
     start : ndarray (M, 2)
@@ -1403,7 +1424,12 @@ def _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_c
         As in randomize(); method is 'greedy', 'strict' or 'annealing', and
         tol is None or a non-negative number.
     jdm : int
-        0 for d = 1.5 and 1 for d = 2.5.
+        0 for d = 1.5, and 1 for d = 2.1 and 2.5.
+    avg_cc : int
+        0 for d = 1.5 and 2.5 (target c(k)), and 1 for d = 2.1 (target the
+        average clustering coefficient). avg_cc=1 is used with jdm=1 only:
+        it selects rewiring_loop_d21, whose swaps preserve the joint degree
+        matrix.
     label : str
         Name of the model in the printed messages, e.g. "d=1.5".
     mix_status : str
@@ -1436,7 +1462,10 @@ def _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_c
     coeff = np.zeros(k_size, dtype=np.float64)
     for k in range(2, k_size):
         if N_k[k] > 0:
-            coeff[k] = 2.0 / (k * (k - 1)) / N_k[k]
+            if avg_cc:
+                coeff[k] = 2.0 / (k * (k - 1))
+            else:
+                coeff[k] = 2.0 / (k * (k - 1)) / N_k[k]
 
     # Target: triangles per degree class of the input graph
     tri_tgt = triangles_per_class(N, np.ascontiguousarray(edges, dtype=np.int64),
@@ -1453,7 +1482,10 @@ def _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_c
 
     if verbose:
         print(f"Rewiring ({label}, method={method}): up to {R} attempts")
-    loop = rewiring_loop_d25 if jdm else rewiring_loop_d15
+    if avg_cc:
+        loop = rewiring_loop_d21
+    else:
+        loop = rewiring_loop_d25 if jdm else rewiring_loop_d15
     out, dist0, dist1, norm, n_att, n_acc, status = loop(
         N, np.ascontiguousarray(start, dtype=np.int64), node_degree, tri_tgt, coeff,
         k_size, seed, R, n_mix, method_code, tol_val, max_draws
@@ -1484,16 +1516,17 @@ def _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_c
 # d = 1.5: degree sequence and degree-dependent clustering coefficient c(k)
 # -----------------------------------------------------------------------
 
-def randomize_d15(N, edges, degrees, rng, rewiring_coeff=500, *, method="greedy",
+def randomize_d15(N, edges, degrees, rng, rewiring_coeff=500, *, method="annealing",
                   tol=None, mixing_coeff=100, verbose=False):
     """
     d = 1.5: randomization that preserves the degree sequence and moves the
     degree-dependent clustering coefficient c(k) toward that of the input.
 
-    This model constrains the degree sequence and c(k), the same constraints
-    as those of the random c(k) model of Colomer-de-Simón et al. (2013).
-    It does not constrain the joint degree matrix. The c(k) constraint can
-    change the degree correlations.
+    The random c(k) model of Colomer-de-Simón et al. (2013) constrains the
+    degree sequence and c(k). This function preserves the degree sequence
+    exactly and moves c(k) toward that of the input by rewiring, which need
+    not reach it. It does not constrain the joint degree matrix, and the
+    rewiring toward c(k) can change the degree correlations.
 
     Steps:
       1. randomize_d1_mixed draws the starting graph: a simple graph with the
@@ -1504,9 +1537,9 @@ def randomize_d15(N, edges, degrees, rng, rewiring_coeff=500, *, method="greedy"
          rule given by method, so that c(k) approaches that of the input
          (rewiring_loop_d15, Numba).
 
-    The output is a simple graph with the degrees of the input. It is not
-    guaranteed to be a uniform sample of the graphs with these degrees and
-    this c(k).
+    The output is a simple graph with the degrees of the input. Its c(k)
+    need not equal that of the input, and the output is not guaranteed to
+    be a uniform sample of the graphs with these degrees and this c(k).
 
     Random numbers are drawn from rng in this order: those of
     randomize_d1_exact, one seed for the swaps of step 1 if
@@ -1542,7 +1575,8 @@ def randomize_d15(N, edges, degrees, rng, rewiring_coeff=500, *, method="greedy"
     start, mix_info = randomize_d1_mixed(N, edges, degrees, rng, mixing_coeff=mixing_coeff,
                                          verbose=verbose)
     return _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_coeff,
-                   jdm=0, label="d=1.5", mix_status=mix_info["_status"], verbose=verbose)
+                   jdm=0, avg_cc=0, label="d=1.5", mix_status=mix_info["_status"],
+                   verbose=verbose)
 
 
 # -----------------------------------------------------------------------
@@ -1607,10 +1641,89 @@ def randomize_d2(N, edges, degrees, rng):
 
 
 # -----------------------------------------------------------------------
+# d = 2.1: joint degree matrix and average clustering coefficient
+# -----------------------------------------------------------------------
+
+def randomize_d21(N, edges, degrees, rng, rewiring_coeff=500, *, method="annealing",
+                  tol=None, mixing_coeff=100, verbose=False):
+    """
+    d = 2.1: randomization that preserves the joint degree matrix (JDM) and
+    moves the average clustering coefficient toward that of the input.
+
+    The average clustering coefficient of a graph with N nodes is
+    c_avg = (1/N) sum_v c_v, where c_v = 2 t_v / (k_v (k_v - 1)) is the
+    local clustering coefficient of node v, k_v is its degree and t_v the
+    number of triangles that contain it, and c_v = 0 if k_v < 2 (the value
+    of networkx.average_clustering with the default count_zeros=True).
+
+    The 2.1K-random graphs of Orsini et al. (2015) are defined as the
+    2K-random graphs (d = 2) with a given average clustering coefficient.
+    This function preserves the JDM exactly and moves c_avg toward that of
+    the input by rewiring, which need not reach it. It is randomize_d25
+    with c_avg in place of the degree-dependent clustering coefficient c(k)
+    as the target. Since the degrees are fixed,
+    c_avg = (1/N) sum_k N_k c(k), where N_k is the number of nodes of degree
+    k, so a graph with the JDM and the c(k) of the input also has its c_avg:
+    the constraints of d = 2, 2.1 and 2.5 are nested. The output of d = 2.1
+    is not constrained to have the c(k) of the input.
+
+    Steps:
+      1. randomize_d2_mixed draws the starting graph: a simple graph with the
+         JDM of the input, drawn by randomize_d2_exact and randomized further
+         by floor(mixing_coeff * M) JDM-preserving swaps.
+      2. _rewire applies at most floor(rewiring_coeff * M) JDM-preserving
+         swap attempts that keep the graph simple, accepting swaps by the
+         rule given by method, so that c_avg approaches that of the input
+         (rewiring_loop_d21, Numba).
+
+    The output is a simple graph with the JDM (and hence the degrees) of the
+    input. Its c_avg need not equal that of the input, and the output is not
+    guaranteed to be a uniform sample of the graphs with this JDM and this
+    c_avg.
+
+    Random numbers are drawn from rng in this order: those of
+    randomize_d2_exact, one seed for the swaps of step 1 if
+    floor(mixing_coeff * M) > 0, and one seed for the rewiring. These are
+    the draws of randomize_d25, so from the same state of rng and with the
+    same mixing_coeff, d = 2.1 and d = 2.5 start the rewiring from the same
+    graph, the output of randomize_d2_mixed.
+
+    Reference:
+        C. Orsini, M. Dankulov, P. Colomer-de-Simón et al., "Quantifying
+        randomness in real networks", Nat. Commun. 6, 8627 (2015),
+        doi:10.1038/ncomms9627
+
+    Parameters
+    ----------
+    N : int
+        Number of nodes.
+    edges : ndarray (M, 2)
+        Input graph; must be simple.
+    degrees : ndarray (N,)
+        Degree of each node in edges.
+    rng : numpy.random.Generator
+    rewiring_coeff, method, tol, mixing_coeff, verbose
+        As in randomize().
+
+    Returns
+    -------
+    edges_out : ndarray (M, 2)
+    info : dict
+        As returned by _rewire: the six keys of randomize(...,
+        return_info=True) and '_status'.
+    """
+    start, mix_info = randomize_d2_mixed(N, edges, degrees, rng, mixing_coeff=mixing_coeff,
+                                         verbose=verbose)
+    return _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_coeff,
+                   jdm=1, avg_cc=1, label="d=2.1", mix_status=mix_info["_status"],
+                   verbose=verbose)
+
+
+# -----------------------------------------------------------------------
 # d = 2.5: joint degree matrix and degree-dependent clustering coefficient c(k)
 # -----------------------------------------------------------------------
 
-def randomize_d25(N, edges, degrees, rng, rewiring_coeff=500, *, method="greedy",
+def randomize_d25(N, edges, degrees, rng, rewiring_coeff=500, *, method="annealing",
                   tol=None, mixing_coeff=100, verbose=False):
     """
     d = 2.5: randomization that preserves the joint degree matrix (JDM) and
@@ -1627,8 +1740,9 @@ def randomize_d25(N, edges, degrees, rng, rewiring_coeff=500, *, method="greedy"
          (rewiring_loop_d25, Numba).
 
     The output is a simple graph with the JDM (and hence the degrees) of the
-    input. It is not guaranteed to be a uniform sample of the graphs with
-    this JDM and this c(k).
+    input. Its c(k) need not equal that of the input, and the output is not
+    guaranteed to be a uniform sample of the graphs with this JDM and this
+    c(k).
 
     Random numbers are drawn from rng in this order: those of
     randomize_d2_exact, one seed for the swaps of step 1 if
@@ -1658,4 +1772,5 @@ def randomize_d25(N, edges, degrees, rng, rewiring_coeff=500, *, method="greedy"
     start, mix_info = randomize_d2_mixed(N, edges, degrees, rng, mixing_coeff=mixing_coeff,
                                          verbose=verbose)
     return _rewire(N, edges, degrees, start, rng, rewiring_coeff, method, tol, mixing_coeff,
-                   jdm=1, label="d=2.5", mix_status=mix_info["_status"], verbose=verbose)
+                   jdm=1, avg_cc=0, label="d=2.5", mix_status=mix_info["_status"],
+                   verbose=verbose)

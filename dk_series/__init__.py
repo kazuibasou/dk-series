@@ -4,8 +4,16 @@ dK-series randomization of networks.
 The dK-series is a family of random graph models that preserve the
 statistics of an input network up to a chosen d: the number of nodes and
 edges (d = 0), the degree sequence (d = 1) and the joint degree matrix
-(d = 2). d = 1.5 adds the degree-dependent clustering coefficient c(k) to
-d = 1, and d = 2.5 adds it to d = 2; c(k) is targeted by rewiring.
+(d = 2). The fractional values d = 2.1 and d = 2.5 of the dK-series add
+clustering to d = 2: d = 2.1 adds the average clustering coefficient, and
+d = 2.5 adds the degree-dependent clustering coefficient c(k). Their
+constraints are nested: a graph with the joint degree matrix and the c(k)
+of the input also has its average clustering coefficient. d = 1.5 adds
+c(k) to d = 1. It is not part of the dK-series of Orsini et al. (2015)
+and corresponds to the "random c(k)" model of Colomer-de-Simón et al.
+(2013). It is not nested with d = 2 or 2.1: d = 1.5 does not preserve the
+joint degree matrix, and d = 2 and 2.1 do not preserve c(k). For d = 1.5,
+2.1 and 2.5, the clustering statistic is targeted by rewiring.
 
 Examples
 --------
@@ -16,7 +24,7 @@ Examples
 >>> G = dk_series.to_networkx(rand_edges, node_map)
 >>> g = dk_series.to_igraph(rand_edges, node_map=node_map)
 """
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 import warnings
 
@@ -26,14 +34,14 @@ from ._io import read_network, write_network
 from ._convert import to_networkx, to_igraph
 from ._core import (
     randomize_d0, randomize_d1, randomize_d1_exact, randomize_d1_mixed, randomize_d15,
-    randomize_d2, randomize_d2_exact, randomize_d2_mixed, randomize_d25,
+    randomize_d2, randomize_d2_exact, randomize_d2_mixed, randomize_d21, randomize_d25,
     _compute_degrees, _empty_info, _count, _MAX_COUNT,
 )
 from ._validate import compare, compare_multiple
 
 
 # Accepted values of d, and the strings used to display them
-_D_STRINGS = {0.0: "0", 1.0: "1", 1.5: "1.5", 2.0: "2", 2.5: "2.5"}
+_D_STRINGS = {0.0: "0", 1.0: "1", 1.5: "1.5", 2.0: "2", 2.1: "2.1", 2.5: "2.5"}
 _METHODS = ("greedy", "strict", "annealing")
 
 
@@ -59,7 +67,7 @@ def _is_float_convertible(x):
 
 
 def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
-              method="greedy", tol=None, mixing_coeff=100, return_info=False,
+              method="annealing", tol=None, mixing_coeff=100, return_info=False,
               verbose=False):
     """
     Generate random networks that preserve the dK-series statistics of a
@@ -71,7 +79,9 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
         Edge array of shape (M, 2) with node indices 0..N-1, e.g. as returned
         by read_network(). Each row is one edge. N is edges.max() + 1.
     d : int or float
-        One of 0, 1, 1.5, 2, 2.5. Default 2.
+        One of 0, 1, 1.5, 2, 2.1, 2.5. Default 2. A NumPy floating-point
+        value is compared with these values rounded to its precision, so
+        np.float32(2.1) selects d = 2.1.
     seed : None, int or numpy.random.Generator
         Seed passed to numpy.random.default_rng. The num samples are drawn
         one after another from a single generator, so with the same seed the
@@ -80,7 +90,7 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
         Number of randomized networks. With num=1 the function returns one
         edge array; with num > 1 it returns a list of edge arrays.
     rewiring_coeff : int or float
-        For d = 1.5 and 2.5: the rewiring makes at most
+        For d = 1.5, 2.1 and 2.5: the rewiring makes at most
         R = rewiring_coeff * M attempts. Default 500. It can stop earlier
         when tol is given or when method='strict' reaches D = 0.
     simple : bool
@@ -88,37 +98,43 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
         or multi-edges), and the input must also be a simple graph. If
         False, d = 0, 1 and 2 use faster configuration-model-type
         constructions, and the output may contain self-loops and
-        multi-edges. d = 1.5 and 2.5 support only simple=True because the
-        degree-dependent clustering coefficient c(k) is defined for simple
-        graphs.
-    method : {'greedy', 'strict', 'annealing'}
-        For d = 1.5 and 2.5: acceptance rule of the rewiring. 'greedy'
-        (default) accepts a swap if it does not increase D. 'strict' accepts
-        a swap only if it decreases D, and stops when D reaches 0.
-        'annealing' uses simulated annealing: the initial temperature is
-        estimated from the data, the temperature is lowered geometrically
-        over the first 90% of the attempts, the best state found is then
-        restored, and the remaining 10% of the attempts use the 'greedy'
-        rule. With a small rewiring_coeff, 'annealing' can end with a larger
-        D than 'greedy', because it spends the first part of the attempts
-        on exploration at high temperature.
+        multi-edges. d = 1.5, 2.1 and 2.5 support only simple=True: the
+        rewiring is implemented for simple graphs, for which c(k) and the
+        average clustering coefficient have their usual meaning (compare()
+        also measures multigraphs, in which they can exceed 1).
+    method : {'annealing', 'greedy', 'strict'}
+        For d = 1.5, 2.1 and 2.5: acceptance rule of the rewiring.
+        'annealing' (default, recommended) uses simulated annealing: the
+        initial temperature is estimated from the data, the temperature is
+        lowered geometrically over the first 90% of the attempts, the best
+        state found is then restored, and the remaining 10% of the attempts
+        use the 'greedy' rule. With a small rewiring_coeff, 'annealing' can
+        end with a larger D than 'greedy', because it spends the first part
+        of the attempts on exploration at high temperature. 'greedy' (the
+        default up to version 2.0.0) accepts a swap if it does not increase
+        D. 'strict' accepts a swap only if it decreases D, and stops when D
+        reaches 0 (for d = 2.1, when D evaluates to exactly 0.0; see Notes).
     tol : float or None
-        For d = 1.5 and 2.5. Default None (use all R attempts). With
+        For d = 1.5, 2.1 and 2.5. Default None (use all R attempts). With
         'greedy' or 'annealing', once D <= tol, the rewiring continues for
         mixing_coeff * M attempts, accepting only swaps that keep D <= tol,
         and then stops (at most R attempts in total). With 'strict', the
-        rewiring stops as soon as D <= tol.
+        rewiring stops as soon as D <= tol. For d = 2.1, a small positive
+        tol such as 1e-12 also treats graphs whose D differs from 0 only by
+        a rounding error as reaching the target (see Notes).
     mixing_coeff : int or float
-        For simple=True with d = 1, 1.5, 2 and 2.5. Default 100. The graph
-        drawn by the exact sampler for d = 1 (degrees) or d = 2 (joint
+        For simple=True with d = 1, 1.5, 2, 2.1 and 2.5. Default 100. The
+        graph drawn by the exact sampler for d = 1 (degrees) or d = 2 (joint
         degree matrix) is further randomized by mixing_coeff * M swap
         attempts that preserve the degrees (d = 1) or the joint degree
         matrix (d = 2) and keep the graph simple, which brings the output
         close to a uniform sample. For d = 2, graphs with many edges and a
         heavy-tailed degree distribution may need a larger value. For
-        d = 1.5 and 2.5, this graph is the starting point of the rewiring,
-        and mixing_coeff * M is also the number of attempts after D <= tol
-        is reached (see tol). With 0, the sampler's output is used as is.
+        d = 1.5, 2.1 and 2.5, this graph (that of d = 1 for d = 1.5, and
+        that of d = 2 for d = 2.1 and 2.5) is the starting point of the
+        rewiring, and mixing_coeff * M is also the number of attempts after
+        D <= tol is reached (see tol). With 0, the sampler's output is used
+        as is.
         For d = 1 and 2 it is not a uniform sample, and its log importance
         weight is returned in info['log_weight'] when return_info=True.
     return_info : bool
@@ -143,23 +159,23 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
         not a real number (bool is not accepted; tol may also be None); or
         if edges does not contain integers.
     ValueError
-        If d is not one of 0, 1, 1.5, 2, 2.5 (values of other types, such as
-        bool or str, included); if num < 1; if method is not 'greedy',
-        'strict' or 'annealing'; if tol, rewiring_coeff or mixing_coeff is
-        negative, nan or inf; if edges does not have shape (M, 2), has no
-        rows, contains a negative index or contains an index greater than
-        2**63 - 1 (with an unsigned integer dtype); if rewiring_coeff * M or
-        mixing_coeff * M exceeds the largest supported number of attempts
-        (about 9.2e16); if d is 1.5 or 2.5 and simple=False; or if
-        simple=True and edges contains self-loops or duplicate edges
-        ('u v' and 'v u' count as the same edge).
+        If d is not one of 0, 1, 1.5, 2, 2.1, 2.5 (values of other types,
+        such as bool or str, included); if num < 1; if method is not
+        'greedy', 'strict' or 'annealing'; if tol, rewiring_coeff or
+        mixing_coeff is negative, nan or inf; if edges does not have shape
+        (M, 2), has no rows, contains a negative index or contains an index
+        greater than 2**63 - 1 (with an unsigned integer dtype); if
+        rewiring_coeff * M or mixing_coeff * M exceeds the largest supported
+        number of attempts (about 9.2e16); if d is 1.5, 2.1 or 2.5 and
+        simple=False; or if simple=True and edges contains self-loops or
+        duplicate edges ('u v' and 'v u' count as the same edge).
 
     Warns
     -----
     UserWarning
         If no pair of edges can be swapped while preserving the degree
-        sequence (d = 1 and 1.5) or the joint degree matrix (d = 2 and 2.5),
-        as in a star or a triangle. No swap is then performed.
+        sequence (d = 1 and 1.5) or the joint degree matrix (d = 2, 2.1 and
+        2.5), as in a star or a triangle. No swap is then performed.
     UserWarning
         If pairs of edges that can be swapped are so rare that the number of
         pair draws reaches its cap, 100 times the planned number of
@@ -182,25 +198,54 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
       mixing_coeff * M swap attempts that preserve the joint degree matrix.
       With simple=False, stub matching that preserves the joint degree
       matrix.
-    - d = 1.5 and 2.5: the output of d = 1 (for d = 1.5) or d = 2 (for
-      d = 2.5) is rewired by swaps that preserve the degree sequence
-      (d = 1.5) or the joint degree matrix (d = 2.5) and keep the graph
-      simple, so that the degree-dependent clustering coefficient c(k)
-      approaches that of the input. d = 1.5 does not constrain the joint
-      degree matrix.
+    - d = 1.5, 2.1 and 2.5: the output of d = 1 (for d = 1.5) or d = 2 (for
+      d = 2.1 and 2.5) is rewired by swaps that preserve the degree
+      sequence (d = 1.5) or the joint degree matrix (d = 2.1 and 2.5) and
+      keep the graph simple, so that a clustering statistic approaches
+      that of the input: the degree-dependent clustering coefficient c(k)
+      for d = 1.5 and 2.5, and the average clustering coefficient for
+      d = 2.1. d = 1.5 does not constrain the joint degree matrix. With the
+      same seed and mixing_coeff, d = 2.1 and 2.5 start the rewiring from
+      the same graph.
 
     The numbers of attempts rewiring_coeff * M and mixing_coeff * M are
     rounded down to integers. rewiring_coeff, method and tol are used only
-    for d = 1.5 and 2.5, and mixing_coeff only for d = 1, 1.5, 2 and 2.5
-    with simple=True. For the other d, and for simple=False, these
+    for d = 1.5, 2.1 and 2.5, and mixing_coeff only for d = 1, 1.5, 2, 2.1
+    and 2.5 with simple=True. For the other d, and for simple=False, these
     arguments are checked and then ignored.
 
-    D is the normalized L1 distance between the degree-dependent clustering
-    coefficient c'(k) of a graph and the c(k) of the input,
-    D = sum_k |c'(k) - c(k)| / sum_k c(k). For the output of d = 1.5 and
-    2.5, D equals compare(edges, result)['ddcc_l1']. If the input has no
-    triangles, D is 0 for a graph without triangles and inf for a graph
-    with triangles.
+    D is the distance to the input that the rewiring reduces. For d = 1.5
+    and 2.5, D is the normalized L1 distance between the degree-dependent
+    clustering coefficient c'(k) of a graph and the c(k) of the input,
+    D = sum_k |c'(k) - c(k)| / sum_k c(k), and for the output D equals
+    compare(edges, result)['ddcc_l1']. For d = 2.1, D is the relative
+    difference between the average clustering coefficient c_avg' of a
+    graph and the c_avg of the input, D = |c_avg' - c_avg| / c_avg, and for
+    the output D equals compare(edges, result)['avg_cc_l1']. Here
+    c_avg = (1/N) sum_v c_v, where c_v = 2 t_v / (k_v (k_v - 1)) is the
+    local clustering coefficient of node v, k_v is its degree, t_v is the
+    number of triangles that contain v, and c_v = 0 if k_v < 2, as in
+    networkx.average_clustering with the default count_zeros=True. If the
+    input has no triangles, D is 0 for a graph without triangles and inf
+    for a graph with triangles.
+
+    For d = 2.1, D is evaluated in floating-point arithmetic as
+    |sum_k w_k (T_k - T'_k)| / sum_k w_k T_k, where T_k and T'_k are the
+    numbers of triangles summed over the nodes of degree k in the input and
+    in the graph, and w_k = 2 / (k (k - 1)); the sums run over k >= 2. A
+    graph whose c_avg equals that of the input in exact arithmetic, but
+    whose T'_k differ from the T_k, can get a tiny positive D instead of 0,
+    because the terms of the sum cancel only up to rounding. D = 0, at
+    which 'strict' stops, and D <= tol with tol = 0 are therefore reached
+    only when D evaluates to exactly 0.0, as it does when T'_k = T_k for
+    every k. A small positive tol, such as 1e-12, treats such graphs as
+    reaching the target. D can also evaluate to exactly 0.0 when some T'_k
+    differ from the T_k. Because of rounding, a D of 0.0 or at the level of
+    rounding errors strongly suggests, but does not prove, that the c_avg of
+    the graph equals that of the input. To check this exactly, compute
+    sum_v 2 t_v / (k_v (k_v - 1)) over the nodes of degree at least 2 for
+    both graphs in rational arithmetic, e.g., with fractions.Fraction and
+    the triangle counts of networkx.triangles.
 
     With tol and method='greedy' or 'annealing', the attempts after
     D <= tol is reached (the attempts inside the tolerance band D <= tol)
@@ -210,7 +255,8 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
     increasing mixing_coeff together with rewiring_coeff (all attempts
     count toward R) gives more accepted swaps inside the band.
 
-    For d = 1.5 and 2.5, the rewiring moves c(k) toward that of the input;
+    For d = 1.5, 2.1 and 2.5, the rewiring moves c(k) or the average
+    clustering coefficient toward that of the input and need not reach it;
     the output is not guaranteed to be a uniform sample of the graphs with
     the preserved statistics.
 
@@ -226,8 +272,9 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
     info has six keys:
 
     - 'initial_distance' (float or None): D of the graph at which the
-      rewiring starts (d = 1.5 and 2.5).
-    - 'final_distance' (float or None): D of the output (d = 1.5 and 2.5).
+      rewiring starts (d = 1.5, 2.1 and 2.5).
+    - 'final_distance' (float or None): D of the output (d = 1.5, 2.1 and
+      2.5).
     - 'stop_reason' (str or None): why the swaps stopped (see below).
     - 'n_attempts' (int or None): number of swap attempts.
     - 'n_accepted' (int or None): number of accepted swaps.
@@ -237,15 +284,16 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
 
     For d = 0, and for simple=False, all six values are None. For d = 1 and
     2, the distances are None, and stop_reason, n_attempts and n_accepted
-    describe the mixing. For d = 1.5 and 2.5, they describe the rewiring,
-    not the mixing that draws its starting graph, and log_weight is None.
+    describe the mixing. For d = 1.5, 2.1 and 2.5, they describe the
+    rewiring, not the mixing that draws its starting graph, and log_weight
+    is None.
     The proposals that estimate the initial temperature of 'annealing' are
     not counted in n_attempts.
 
     stop_reason takes one of three values:
 
-    - 'max_attempts': all planned attempts were made (for d = 1.5 and 2.5:
-      all R attempts were made, including when R ran out inside the
+    - 'max_attempts': all planned attempts were made (for d = 1.5, 2.1 and
+      2.5: all R attempts were made, including when R ran out inside the
       tolerance band), or the swaps stopped at the cap on pair draws (a
       warning is issued).
     - 'tolerance': 'strict' reached D <= tol (D = 0 if tol is None), or
@@ -254,13 +302,14 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
     - 'no_rewirable_pair': no pair of edges can be swapped, so no attempt
       was made (a warning is issued).
 
-    For d = 1.5 and 2.5, the mixing that draws the starting graph can also
-    issue the warnings, while info describes the rewiring only; stop_reason
-    then tells how the rewiring stopped.
+    For d = 1.5, 2.1 and 2.5, the mixing that draws the starting graph can
+    also issue the warnings, while info describes the rewiring only;
+    stop_reason then tells how the rewiring stopped.
 
     The num samples are drawn one after another from the generator
-    numpy.random.default_rng(seed). The same seed gives the same results
-    and info, and the result for num=1 equals the first sample for
+    numpy.random.default_rng(seed). With the same versions of dk_series,
+    NumPy and Numba on the same platform, the same seed gives the same
+    results and info. The result for num=1 equals the first sample for
     num > 1. A numpy.random.Generator passed as seed is used as it is, so
     its state advances.
     """
@@ -268,11 +317,15 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
     d_val = None
     if _is_real(d):
         for value in _D_STRINGS:
-            if d == value:
+            # A NumPy floating-point d is compared with the value rounded to its own
+            # precision, so np.float32(2.1) selects 2.1 with NumPy 1 as with NumPy 2
+            # (NumPy 1 would compare in float64, where it differs from 2.1)
+            ref = d.dtype.type(value) if isinstance(d, np.floating) else value
+            if d == ref:
                 d_val = value
                 break
     if d_val is None:
-        raise ValueError(f"d must be one of 0, 1, 1.5, 2, 2.5; got {d!r}")
+        raise ValueError(f"d must be one of 0, 1, 1.5, 2, 2.1, 2.5; got {d!r}")
 
     # 2. num
     if isinstance(num, (bool, np.bool_)) or not isinstance(num, (int, np.integer)):
@@ -336,10 +389,11 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
 
     # 7. d and simple
     simple = bool(simple)
-    if d_val in (1.5, 2.5) and not simple:
+    if d_val in (1.5, 2.1, 2.5) and not simple:
         raise ValueError(
-            "d=1.5 and d=2.5 support only simple=True, because the degree-dependent "
-            "clustering coefficient c(k) is defined for simple graphs."
+            "d=1.5, d=2.1 and d=2.5 support only simple=True, because the rewiring toward "
+            "the clustering coefficients (c(k) for d=1.5 and d=2.5, the average clustering "
+            "coefficient for d=2.1) is implemented for simple graphs."
         )
 
     # 8. simple=True requires a simple input graph
@@ -392,6 +446,10 @@ def randomize(edges, d=2, seed=None, num=1, rewiring_coeff=500, simple=True, *,
             else:
                 out = randomize_d2(N, edges_i, degrees, rng)
                 info = _empty_info()
+        elif d_val == 2.1:
+            out, info = randomize_d21(N, edges_i, degrees, rng, rewiring_coeff,
+                                      method=method, tol=tol, mixing_coeff=mixing_coeff,
+                                      verbose=verbose)
         else:
             out, info = randomize_d25(N, edges_i, degrees, rng, rewiring_coeff,
                                       method=method, tol=tol, mixing_coeff=mixing_coeff,

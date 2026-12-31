@@ -42,27 +42,48 @@ mixing_loop
     Swaps that preserve the degrees (jdm=0, d = 1) or the JDM (jdm=1, d = 2).
     Every swap that keeps the graph simple is accepted.
 rewiring_loop
-    Swaps that move the degree-dependent clustering coefficient c(k) toward a
+    Swaps that move the degree-dependent clustering coefficient c(k)
+    (avg_cc=0) or the average clustering coefficient (avg_cc=1) toward a
     target, with the acceptance rule METHOD_GREEDY, METHOD_STRICT or
-    METHOD_ANNEALING. rewiring_loop_d15 calls it with jdm=0 (degree-preserving
-    swaps; the JDM is not constrained), and rewiring_loop_d25 with jdm=1
-    (JDM-preserving swaps).
+    METHOD_ANNEALING. rewiring_loop_d15 calls it with jdm=0 and avg_cc=0
+    (degree-preserving swaps, the JDM is not constrained; target c(k)),
+    rewiring_loop_d25 with jdm=1 and avg_cc=0 (JDM-preserving swaps; target
+    c(k)), and rewiring_loop_d21 with jdm=1 and avg_cc=1 (JDM-preserving
+    swaps; target the average clustering coefficient).
 
-Distance to the target c(k)
----------------------------
+Distance to the target
+----------------------
 Let tri[k] be the number of triangles summed over the nodes of degree k (a
-triangle is counted once at each of its three nodes), N_k the number of nodes
-of degree k, and coeff[k] = 2 / (k (k - 1)) / N_k for k >= 2 with N_k > 0
-(0 otherwise), so that c(k) = coeff[k] * tri[k]. rewiring_loop keeps tri[k]
-as integers and evaluates
+triangle is counted once at each of its three nodes) and N_k the number of
+nodes of degree k. rewiring_loop keeps tri[k] as integers and evaluates a
+distance dist and a normalization norm from the integer counts whenever it
+needs them; D = dist / norm. The coefficients coeff[k] are passed by the
+caller, and every sum below runs over k >= 2 in increasing k.
 
-    dist = sum over k >= 2, in increasing k, of coeff[k] * |tri_target[k] - tri[k]|
-    norm = sum over k >= 2, in increasing k, of coeff[k] * tri_target[k]
+With avg_cc=0 (target c(k)), coeff[k] = 2 / (k (k - 1)) / N_k for k >= 2
+with N_k > 0 (0 otherwise), so that c(k) = coeff[k] * tri[k], and
 
-from the integer counts whenever it needs them. D = dist / norm is the
-normalized L1 distance between c(k) and the target. The sum for dist skips
-the classes that contain no node and have tri_target[k] = 0; their terms are
-0, so skipping them does not change the value.
+    dist = sum of coeff[k] * |tri_target[k] - tri[k]|
+    norm = sum of coeff[k] * tri_target[k]
+
+D is the normalized L1 distance between c(k) and the target.
+
+With avg_cc=1 (target the average clustering coefficient),
+coeff[k] = 2 / (k (k - 1)) for k >= 2 with N_k > 0 (0 otherwise), and
+
+    dist = |sum of coeff[k] * (tri_target[k] - tri[k])|
+    norm = sum of coeff[k] * tri_target[k]
+
+The local clustering coefficient of a node v of degree k_v >= 2 is
+2 t_v / (k_v (k_v - 1)), where t_v is the number of triangles that contain v,
+and it is 0 for k_v < 2. The average clustering coefficient of a graph with N
+nodes, c_avg = (1/N) sum_v 2 t_v / (k_v (k_v - 1)), therefore equals
+(1/N) sum of coeff[k] * tri[k]. N and the degrees do not change, so D is the
+relative difference |c_avg - c_avg_target| / c_avg_target.
+
+The sum for dist skips the classes that contain no node and have
+tri_target[k] = 0; their terms are 0, so skipping them does not change the
+value.
 
 dist is a floating-point sum, and the acceptance rules of rewiring_loop and
 the estimate of the initial temperature compare these floating-point values.
@@ -70,6 +91,20 @@ Two graphs whose distances are equal in exact arithmetic (for example, when
 two classes have equal coefficients) can get values of dist that differ by a
 rounding error; for a swap between such graphs, the rounding decides whether
 dist decreases, increases or stays the same.
+
+With avg_cc=1, the terms of the sum for dist can have either sign. A graph
+whose c_avg equals the target in exact arithmetic, but with
+tri[k] != tri_target[k] for some k, can get a small positive dist instead of
+0.0 (a rounding error, typically of the order of 1e-16 times the sum of the
+absolute values of the terms), because the terms cancel only up to rounding.
+For example, with tri_target[k] - tri[k] = 1, -2 and -2 for k = 2, 3 and 4
+(and 0 for the other k), the terms 1 - 2/3 - 1/3 sum to 0, but dist
+evaluates to about 5.6e-17. D = 0, and the tolerance tol = 0, are
+therefore reached only when dist evaluates to 0.0, as it does when
+tri[k] = tri_target[k] for every k. A small positive tol, such as 1e-12,
+treats such graphs as reaching the target. dist can also evaluate to 0.0
+while tri[k] != tri_target[k] for some k: with the differences 1 and -3
+for k = 2 and 3 (and 0 for the other k), 1 - 3 * (1/3) evaluates to 0.0.
 
 Status codes
 ------------
@@ -271,15 +306,19 @@ def triangles_per_class(N, edges, node_degree, k_size):
 
 
 @numba.njit(cache=True, inline="always")   # called once per attempt; inlined into its callers
-def _dist_mismatch(tri_target, tri_cur, delta, coeff, classes):
+def _dist_mismatch(tri_target, tri_cur, delta, coeff, classes, avg_cc):
     """Return (dist, mismatch) for the triangle counts tri_cur + delta.
 
-    dist = sum over k >= 2, in increasing k, of coeff[k] * |tri_target[k] - n_k|
-    and mismatch = sum over k >= 2 of |tri_target[k] - n_k|, with
-    n_k = tri_cur[k] + delta[k]. The sums run over the entries k >= 2 of
-    classes, which lists in increasing order every class whose term can be
-    nonzero; each class left out has n_k = tri_target[k] = 0 and would add
-    coeff[k] * 0, so the result equals the sum over all k >= 2.
+    With n_k = tri_cur[k] + delta[k] and the sums over k >= 2 in increasing
+    k, mismatch = sum of |tri_target[k] - n_k| and
+
+        dist = sum of coeff[k] * |tri_target[k] - n_k|      (avg_cc=0)
+        dist = |sum of coeff[k] * (tri_target[k] - n_k)|    (avg_cc=1)
+
+    The sums run over the entries k >= 2 of classes, which lists in
+    increasing order every class whose term can be nonzero; each class left
+    out has n_k = tri_target[k] = 0 and would add coeff[k] * 0, so the
+    result equals the sum over all k >= 2.
     """
     dist = 0.0
     mismatch = 0
@@ -288,11 +327,26 @@ def _dist_mismatch(tri_target, tri_cur, delta, coeff, classes):
         if k < 2:
             continue
         diff = tri_target[k] - (tri_cur[k] + delta[k])
-        if diff < 0:
-            diff = -diff
-        dist += coeff[k] * diff
-        mismatch += diff
+        abs_diff = -diff if diff < 0 else diff
+        if avg_cc == 0:
+            dist += coeff[k] * abs_diff
+        else:
+            dist += coeff[k] * diff     # signed; the absolute value is taken below
+        mismatch += abs_diff
+    if avg_cc != 0:
+        dist = abs(dist)
     return dist, mismatch
+
+
+@numba.njit(cache=True)
+def _at_target(dist, mismatch, avg_cc):
+    """Return True if D = 0: mismatch == 0 (every triangle count equals its
+    target) for avg_cc=0, and dist == 0.0 for avg_cc=1, where dist can be 0.0
+    while some triangle counts differ from their targets.
+    """
+    if avg_cc == 0:
+        return mismatch == 0
+    return dist == 0.0
 
 
 @numba.njit(cache=True)
@@ -656,19 +710,19 @@ def mixing_loop(N, edges, node_degree, seed, n_trials, jdm, max_draws):
 
 
 # -----------------------------------------------------------------------
-# Rewiring toward a target c(k)
+# Rewiring toward a target c(k) or average clustering coefficient
 # -----------------------------------------------------------------------
 
 @numba.njit(cache=True)
 def _estimate_t0(cur, nlist, ncount, node_degree, tri_target, tri_cur, coeff, classes,
-                 dist, jdm, n_proposals, draws, max_draws, num_tri_to_add):
+                 dist, jdm, avg_cc, n_proposals, draws, max_draws, num_tri_to_add):
     """Estimate the initial temperature of the annealing.
 
     Makes n_proposals proposals at the current graph without changing it,
     skips the ones that would create a multi-edge, and collects the positive
-    increases of dist. Returns (found, draws, T0) with T0 = median of the
-    collected increases / ln 2 (0 if there is none). found is False if
-    max_draws was reached.
+    increases of dist (computed as selected by avg_cc). Returns
+    (found, draws, T0) with T0 = median of the collected increases / ln 2
+    (0 if there is none). found is False if max_draws was reached.
     """
     ups = np.empty(n_proposals, dtype=np.float64)
     n_up = 0
@@ -684,7 +738,7 @@ def _estimate_t0(cur, nlist, ncount, node_degree, tri_target, tri_cur, coeff, cl
             continue
         _swap_delta(nlist, ncount, node_degree, u1, v1, u2, v2, case, num_tri_to_add, classes)
         new_dist, new_mismatch = _dist_mismatch(tri_target, tri_cur, num_tri_to_add,
-                                                coeff, classes)
+                                                coeff, classes, avg_cc)
         increase = new_dist - dist
         if increase > 0.0:
             ups[n_up] = increase
@@ -696,8 +750,9 @@ def _estimate_t0(cur, nlist, ncount, node_degree, tri_target, tri_cur, coeff, cl
 
 @numba.njit(cache=True)
 def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix,
-                  method, tol, max_draws, jdm):
-    """Rewire a simple graph so that its c(k) approaches a target.
+                  method, tol, max_draws, jdm, avg_cc):
+    """Rewire a simple graph so that its c(k) (avg_cc=0) or its average
+    clustering coefficient (avg_cc=1) approaches a target.
 
     The swaps preserve the degrees (jdm=0) or the joint degree matrix (jdm=1)
     and keep the graph simple (module docstring). The kernel keeps the
@@ -717,8 +772,9 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
         Target triangle counts per degree class, as returned by
         triangles_per_class for the original graph.
     coeff : float64 ndarray of shape (k_size,)
-        coeff[k] = 2 / (k * (k - 1)) / N_k for k >= 2 with N_k > 0, and 0
-        otherwise.
+        With avg_cc=0, coeff[k] = 2 / (k * (k - 1)) / N_k for k >= 2 with
+        N_k > 0, and 0 otherwise. With avg_cc=1, coeff[k] = 2 / (k * (k - 1))
+        for k >= 2 with N_k > 0, and 0 otherwise.
     k_size : int
         Number of degree classes; must be larger than the maximum degree.
     seed : int
@@ -739,7 +795,12 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
     jdm : int
         0: degree-preserving swaps; the joint degree matrix is not
         constrained (d = 1.5). 1: swaps that preserve the joint degree matrix
-        (d = 2.5).
+        (d = 2.1 and 2.5).
+    avg_cc : int
+        0: the target is c(k), and dist is the sum of the per-class
+        distances (d = 1.5 and 2.5). 1: the target is the average clustering
+        coefficient, and dist is the absolute value of the sum of the signed
+        per-class differences (d = 2.1). See the module docstring.
 
     Returns
     -------
@@ -773,10 +834,14 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
     The tolerance is reached when tol >= 0 and either norm > 0 and
     dist / norm <= tol, or norm == 0 and no triangle is left.
 
+    D = 0 means that the triangle counts equal the target (avg_cc=0), or
+    that dist == 0.0 (avg_cc=1; the triangle counts can then differ from the
+    target, see the module docstring).
+
     Checks at the start, in this order:
 
-    1. METHOD_STRICT: if the triangle counts equal the target (dist = 0) or
-       the tolerance is reached, return STATUS_TOLERANCE with no attempt.
+    1. METHOD_STRICT: if D = 0 or the tolerance is reached, return
+       STATUS_TOLERANCE with no attempt.
     2. Other methods: if the tolerance is reached and n_mix == 0, return
        STATUS_TOLERANCE with no attempt.
     3. If R == 0, return STATUS_MAX_ATTEMPTS.
@@ -793,7 +858,7 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
     that such swaps reach from the graph at which the band was entered; if
     the band splits into several such parts, the output is not uniform over
     the whole band. METHOD_STRICT returns STATUS_TOLERANCE as soon as an
-    accepted swap makes dist = 0 or reaches the tolerance. In every case the
+    accepted swap makes D = 0 or reaches the tolerance. In every case the
     total number of attempts is at most R.
 
     Annealing: unless the loop starts inside the band, the initial
@@ -837,12 +902,13 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
     norm = 0.0
     for k in range(2, k_size):
         norm += coeff[k] * tri_target[k]
-    dist, mismatch = _dist_mismatch(tri_target, tri_cur, num_tri_to_add, coeff, classes)
+    dist, mismatch = _dist_mismatch(tri_target, tri_cur, num_tri_to_add, coeff, classes,
+                                    avg_cc)
     dist_init = dist
 
     # Checks at the start
     if method == METHOD_STRICT:
-        if mismatch == 0 or _reached(dist, mismatch, norm, tol):
+        if _at_target(dist, mismatch, avg_cc) or _reached(dist, mismatch, norm, tol):
             return cur, dist_init, dist, norm, 0, 0, STATUS_TOLERANCE
     elif _reached(dist, mismatch, norm, tol) and n_mix <= 0:
         return cur, dist_init, dist, norm, 0, 0, STATUS_TOLERANCE
@@ -860,8 +926,8 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
     T0 = 0.0
     if method == METHOD_ANNEALING and not in_band:
         found, draws, T0 = _estimate_t0(cur, nlist, ncount, node_degree, tri_target,
-                                        tri_cur, coeff, classes, dist, jdm, T0_PROPOSALS,
-                                        draws, max_draws, num_tri_to_add)
+                                        tri_cur, coeff, classes, dist, jdm, avg_cc,
+                                        T0_PROPOSALS, draws, max_draws, num_tri_to_add)
         if not found:
             return cur, dist_init, dist, norm, 0, 0, STATUS_MAX_DRAWS
 
@@ -910,7 +976,7 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
             _swap_delta(nlist, ncount, node_degree, u1, v1, u2, v2, case, num_tri_to_add,
                         classes)
             new_dist, new_mismatch = _dist_mismatch(tri_target, tri_cur, num_tri_to_add,
-                                                    coeff, classes)
+                                                    coeff, classes, avg_cc)
 
             if in_band:
                 accept = _reached(new_dist, new_mismatch, norm, tol)
@@ -947,7 +1013,8 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
                     best_dist = dist
 
                 if method == METHOD_STRICT:
-                    if mismatch == 0 or _reached(dist, mismatch, norm, tol):
+                    if (_at_target(dist, mismatch, avg_cc)
+                            or _reached(dist, mismatch, norm, tol)):
                         status = STATUS_TOLERANCE
                         break
                 elif (not in_band) and _reached(dist, mismatch, norm, tol):
@@ -969,10 +1036,11 @@ def rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_m
 @numba.njit(cache=True)
 def rewiring_loop_d15(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix,
                       method, tol, max_draws):
-    """Rewiring for d = 1.5: rewiring_loop with jdm=0.
+    """Rewiring for d = 1.5: rewiring_loop with jdm=0 and avg_cc=0.
 
     The swaps preserve the degree of every node and keep the graph simple;
-    the joint degree matrix is not constrained.
+    the joint degree matrix is not constrained. The target is c(k), and
+    coeff[k] = 2 / (k * (k - 1)) / N_k for k >= 2 with N_k > 0 (0 otherwise).
 
     Parameters
     ----------
@@ -986,16 +1054,44 @@ def rewiring_loop_d15(N, edges, node_degree, tri_target, coeff, k_size, seed, R,
         STATUS_NO_PAIR or STATUS_MAX_DRAWS.
     """
     return rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix,
-                         method, tol, max_draws, 0)
+                         method, tol, max_draws, 0, 0)
+
+
+@numba.njit(cache=True)
+def rewiring_loop_d21(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix,
+                      method, tol, max_draws):
+    """Rewiring for d = 2.1: rewiring_loop with jdm=1 and avg_cc=1.
+
+    The swaps preserve the joint degree matrix (and hence the degree of every
+    node) and keep the graph simple, as for d = 2.5. The target is the
+    average clustering coefficient, and coeff[k] = 2 / (k * (k - 1)) for
+    k >= 2 with N_k > 0 (0 otherwise). D = dist / norm is the relative
+    difference between the average clustering coefficient and that of the
+    target (module docstring).
+
+    Parameters
+    ----------
+    N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix, method, tol, max_draws
+        As in rewiring_loop.
+
+    Returns
+    -------
+    out_edges, dist_init, dist_final, norm, n_attempts, n_accepted, status
+        As in rewiring_loop. status is STATUS_MAX_ATTEMPTS, STATUS_TOLERANCE,
+        STATUS_NO_PAIR or STATUS_MAX_DRAWS.
+    """
+    return rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix,
+                         method, tol, max_draws, 1, 1)
 
 
 @numba.njit(cache=True)
 def rewiring_loop_d25(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix,
                       method, tol, max_draws):
-    """Rewiring for d = 2.5: rewiring_loop with jdm=1.
+    """Rewiring for d = 2.5: rewiring_loop with jdm=1 and avg_cc=0.
 
     The swaps preserve the joint degree matrix (and hence the degree of every
-    node) and keep the graph simple.
+    node) and keep the graph simple. The target is c(k), and
+    coeff[k] = 2 / (k * (k - 1)) / N_k for k >= 2 with N_k > 0 (0 otherwise).
 
     Parameters
     ----------
@@ -1009,4 +1105,4 @@ def rewiring_loop_d25(N, edges, node_degree, tri_target, coeff, k_size, seed, R,
         STATUS_NO_PAIR or STATUS_MAX_DRAWS.
     """
     return rewiring_loop(N, edges, node_degree, tri_target, coeff, k_size, seed, R, n_mix,
-                         method, tol, max_draws, 1)
+                         method, tol, max_draws, 1, 0)

@@ -2,15 +2,16 @@
 Tests for the dk_series package.
 
 randomize() on the bundled networks:
-  - d = 0, 1, 1.5, 2, 2.5 with simple=True (the default), and d = 0, 1, 2
-    with simple=False (d = 1.5 and 2.5 accept only simple=True)
+  - d = 0, 1, 1.5, 2, 2.1, 2.5 with simple=True (the default), and
+    d = 0, 1, 2 with simple=False (d = 1.5, 2.1 and 2.5 accept only
+    simple=True)
   - Networks: soc-karate and soc-dolphins (small), ca-netscience, ca-csphd
     and example-network (larger)
   - Each combination runs once with seed=0 and the default arguments
     (rand_cached), and the tests that check it share the result.
   - Checks: edge count, simple output (simple=True), degree of every node
-    (d >= 1), joint degree matrix (d = 2, 2.5), reproducibility, and the
-    info dict returned with return_info=True.
+    (d >= 1), joint degree matrix (d = 2, 2.1, 2.5), reproducibility, and
+    the info dict returned with return_info=True.
 
 Other tests:
   - read_network() and write_network(): self-loops and repeated edges are
@@ -22,6 +23,11 @@ Other tests:
   - Swaps and rewiring: graphs without swappable pairs, the cap on pair
     draws, method, tol, mixing_coeff, the order of the random numbers, and
     the distance D in info
+  - d = 2.1: D is the relative difference of the average clustering
+    coefficient, the starting graph is that of d = 2.5, 'strict' stops
+    when D evaluates to 0.0, and 'annealing' (its initial temperature
+    included) depends on the target only through the average clustering
+    coefficient
   - The Numba kernels called directly: which attempts count, the acceptance
     rules of 'greedy', 'strict' and 'annealing', and the tolerance band
   - Output frequencies on small graphs whose realizations can be listed
@@ -35,6 +41,7 @@ samplers by enumerating their decision trees.
 import contextlib
 import faulthandler
 import functools
+import inspect
 import itertools
 import math
 import os
@@ -42,6 +49,7 @@ import re
 import sys
 import warnings
 from collections import Counter
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -156,8 +164,13 @@ def abort_after(seconds, capsys):
             faulthandler.cancel_dump_traceback_later()
 
 
-def kernel_inputs(edges):
-    """Return (N, degrees, k_size, coeff, tri) for calling the Numba kernels on edges."""
+def kernel_inputs(edges, avg_cc=False):
+    """Return (N, degrees, k_size, coeff, tri) for calling the Numba kernels on edges.
+
+    coeff[k] is 2 / (k (k - 1)) / N_k (target c(k): rewiring_loop_d15 and rewiring_loop_d25), or
+    2 / (k (k - 1)) if avg_cc (target the average clustering coefficient: rewiring_loop_d21), for
+    k >= 2 with N_k > 0.
+    """
     N = int(edges.max()) + 1
     deg = node_degrees(edges, N).astype(np.int64)
     k_size = int(deg.max()) + 1
@@ -165,9 +178,23 @@ def kernel_inputs(edges):
     coeff = np.zeros(k_size, dtype=np.float64)
     for k in range(2, k_size):
         if N_k[k] > 0:
-            coeff[k] = 2.0 / (k * (k - 1)) / N_k[k]
+            coeff[k] = 2.0 / (k * (k - 1)) if avg_cc else 2.0 / (k * (k - 1)) / N_k[k]
     tri = _numba_core.triangles_per_class(N, edges, deg, k_size)
     return N, deg, k_size, coeff, tri
+
+
+def kernel_inputs_for(kernel, edges):
+    """kernel_inputs with the coefficients of the given rewiring kernel."""
+    return kernel_inputs(edges, avg_cc=(kernel == "rewiring_loop_d21"))
+
+
+def avg_cc_dist(tri_target, tri, coeff):
+    """dist of the average-clustering mode computed in Python: |sum over k >= 2, in increasing k,
+    of coeff[k] * (tri_target[k] - tri[k])|."""
+    s = 0.0
+    for k in range(2, len(coeff)):
+        s += coeff[k] * (int(tri_target[k]) - int(tri[k]))
+    return abs(s)
 
 
 def no_pair_message(d):
@@ -196,9 +223,18 @@ NETWORK_FILES = {
 }
 NETWORKS = list(NETWORK_FILES)
 
-ALL_D = [0, 1, 1.5, 2, 2.5]
+ALL_D = [0, 1, 1.5, 2, 2.1, 2.5]
 # (d, simple) combinations accepted by randomize()
 D_SIMPLE = [(d, True) for d in ALL_D] + [(d, False) for d in (0, 1, 2)]
+# d of the models that rewire toward a clustering target, the d of their starting graph, and the
+# key of compare() that equals their distance D
+REWIRING_D = [1.5, 2.1, 2.5]
+START_D = {1.5: 1, 2.1: 2, 2.5: 2}
+DIST_KEY = {1.5: "ddcc_l1", 2.1: "avg_cc_l1", 2.5: "ddcc_l1"}
+# Rewiring kernels and the d of their starting graph
+KERNEL_START = [("rewiring_loop_d15", 1), ("rewiring_loop_d21", 2), ("rewiring_loop_d25", 2)]
+REWIRING_KERNELS = [kernel for kernel, _ in KERNEL_START]
+COMPARE_KEYS = ["degree_dist_l1", "jdm_l1", "ddcc_l1", "avg_cc_l1"]
 
 INFO_KEYS = {"initial_distance", "final_distance", "stop_reason",
              "n_attempts", "n_accepted", "log_weight"}
@@ -256,7 +292,7 @@ def csphd():
 _RAND_CACHE = {}
 
 
-def rand_cached(network_name, d, simple=True, seed=0, method="greedy", tol=None,
+def rand_cached(network_name, d, simple=True, seed=0, method="annealing", tol=None,
                 mixing_coeff=100, rewiring_coeff=500):
     """Return (rand_edges, info) of randomize() on a bundled network.
 
@@ -411,7 +447,7 @@ class TestSimpleTrue:
 # -----------------------------------------------------------------------
 
 @pytest.mark.parametrize("network_name", NETWORKS)
-@pytest.mark.parametrize("d,simple", [(1, True), (1.5, True), (2, True), (2.5, True),
+@pytest.mark.parametrize("d,simple", [(1, True), (1.5, True), (2, True), (2.1, True), (2.5, True),
                                       (1, False), (2, False)])
 class TestDegreeDistPreserved:
     def test_degree_dist_l1_zero(self, network_name, d, simple):
@@ -431,11 +467,11 @@ class TestDegreeDistPreserved:
 
 
 # -----------------------------------------------------------------------
-# Randomization: joint degree matrix preserved (d = 2, 2.5)
+# Randomization: joint degree matrix preserved (d = 2, 2.1, 2.5)
 # -----------------------------------------------------------------------
 
 @pytest.mark.parametrize("network_name", NETWORKS)
-@pytest.mark.parametrize("d,simple", [(2, True), (2.5, True), (2, False)])
+@pytest.mark.parametrize("d,simple", [(2, True), (2.1, True), (2.5, True), (2, False)])
 class TestJDMPreserved:
     def test_jdm_l1_zero(self, network_name, d, simple):
         """Check that compare() finds the joint degree distribution of the input in the output."""
@@ -523,7 +559,8 @@ class TestNumArg:
         out = dk_series.randomize(edges, d=d, seed=5, mixing_coeff=0, num=2)
         assert np.array_equal(out[0], expected[0]) and np.array_equal(out[1], expected[1])
 
-    @pytest.mark.parametrize("d,mixed", [(1.5, randomize_d1_mixed), (2.5, randomize_d2_mixed)])
+    @pytest.mark.parametrize("d,mixed", [(1.5, randomize_d1_mixed), (2.1, randomize_d2_mixed),
+                                         (2.5, randomize_d2_mixed)])
     def test_rewiring_seed_drawn_without_rewiring_attempts(self, karate, d, mixed):
         """Check that with rewiring_coeff=0 the seed of the rewiring is still drawn (both samples of num=2)."""
         edges, node_map = karate
@@ -543,22 +580,37 @@ class TestNumArg:
 # -----------------------------------------------------------------------
 
 class TestInputValidation:
-    @pytest.mark.parametrize("d", ["2", True, False, np.bool_(True), None, 3, -1, 0.5, 1.25,
-                                   2.4999, float("nan"), 1 + 0j, [1]])
+    @pytest.mark.parametrize("d", ["2", "2.1", True, False, np.bool_(True), None, 3, -1, 0.5, 1.25,
+                                   2.2, 2.11, 2.0999, 2.4999, float("nan"), 1 + 0j, [1],
+                                   np.float32(2.0999), np.float16(2.11)])
     def test_invalid_d(self, d):
-        """Check that d other than 0, 1, 1.5, 2, 2.5, including bool and non-numbers, raises ValueError."""
-        msg = f"d must be one of 0, 1, 1.5, 2, 2.5; got {d!r}"
+        """Check that d other than 0, 1, 1.5, 2, 2.1, 2.5, including bool and non-numbers, raises ValueError."""
+        msg = f"d must be one of 0, 1, 1.5, 2, 2.1, 2.5; got {d!r}"
         with pytest.raises(ValueError, match=re.escape(msg)):
             dk_series.randomize(HEXAGON_CHORD, d=d, seed=0)
 
     @pytest.mark.parametrize("d,expected", [(np.int64(2), 2), (2.0, 2), (np.float64(2.5), 2.5),
-                                            (np.float32(1.5), 1.5), (np.int32(0), 0),
-                                            (np.uint8(1), 1)])
+                                            (np.float64(2.1), 2.1), (np.float32(1.5), 1.5),
+                                            (np.int32(0), 0), (np.uint8(1), 1)])
     def test_numeric_types_of_d(self, d, expected):
         """Check that int, float and NumPy values of d equal to an allowed value are accepted."""
         r1 = dk_series.randomize(HEXAGON_CHORD, d=d, seed=3, rewiring_coeff=5)
         r2 = dk_series.randomize(HEXAGON_CHORD, d=expected, seed=3, rewiring_coeff=5)
         assert np.array_equal(r1, r2)
+
+    @pytest.mark.parametrize("d", [np.float32(2.1), np.float16(2.1)])
+    def test_reduced_precision_2_1_selects_d21(self, karate, capsys, d):
+        """Check that np.float32(2.1) and np.float16(2.1), which differ from 2.1 in float64, select d=2.1: a
+        NumPy floating-point d is compared with the allowed values rounded to its precision, with NumPy 1 as
+        with NumPy 2."""
+        assert float(d) != 2.1
+        edges, _ = karate
+        out, info = dk_series.randomize(edges, d=d, seed=0, rewiring_coeff=5, return_info=True,
+                                        verbose=True)
+        assert capsys.readouterr().out.splitlines()[0] == "--- Randomization 1/1 (d=2.1) ---"
+        expected, expected_info = dk_series.randomize(edges, d=2.1, seed=0, rewiring_coeff=5,
+                                                      return_info=True)
+        assert np.array_equal(out, expected) and info == expected_info
 
     @pytest.mark.parametrize("num", [1.0, 2.5, "2", True, np.bool_(True), None])
     def test_num_type(self, num):
@@ -614,15 +666,16 @@ class TestInputValidation:
         with pytest.raises(ValueError, match=re.escape(msg)):
             dk_series.randomize(HEXAGON_CHORD, d=2.5, seed=0, **{name: value})
 
+    @pytest.mark.parametrize("d", [2.1, 2.5])
     @pytest.mark.parametrize("kwargs", [
         dict(tol=None), dict(tol=0), dict(tol=np.float64(0.5)), dict(tol=np.int64(1)),
         dict(rewiring_coeff=0), dict(rewiring_coeff=1.5), dict(rewiring_coeff=np.int64(3)),
         dict(mixing_coeff=0.0), dict(mixing_coeff=np.float64(0.25)),
         dict(method="strict"), dict(method="annealing"),
     ])
-    def test_valid_options_accepted(self, kwargs):
+    def test_valid_options_accepted(self, d, kwargs):
         """Check that valid values of method, tol and the coefficients are accepted."""
-        rand = dk_series.randomize(HEXAGON_CHORD, d=2.5, seed=0, **kwargs)
+        rand = dk_series.randomize(HEXAGON_CHORD, d=d, seed=0, **kwargs)
         assert rand.shape == HEXAGON_CHORD.shape
 
     @pytest.mark.parametrize("d,simple,kwargs", [
@@ -745,7 +798,7 @@ class TestInputValidation:
             dk_series.randomize(bad, d=1, rewiring_coeff=-1)
         with pytest.raises(TypeError, match="^edges must contain integer"):
             dk_series.randomize(bad, d=1.5, simple=False)
-        with pytest.raises(ValueError, match="^d=1.5 and d=2.5 support only simple=True"):
+        with pytest.raises(ValueError, match="^d=1.5, d=2.1 and d=2.5 support only simple=True"):
             dk_series.randomize(np.array([(0, 1), (0, 1)]), d=1.5, simple=False)
 
     def test_invalid_input_prints_nothing(self, capsys):
@@ -755,16 +808,19 @@ class TestInputValidation:
         with pytest.raises(ValueError):
             dk_series.randomize(HEXAGON_CHORD, d=1.5, simple=False, verbose=True)
         with pytest.raises(ValueError):
+            dk_series.randomize(HEXAGON_CHORD, d=2.1, simple=False, verbose=True)
+        with pytest.raises(ValueError):
             dk_series.randomize(np.vstack([HEXAGON_CHORD, [(0, 1)]]), d=2, verbose=True)
         assert capsys.readouterr().out == ""
 
-    @pytest.mark.parametrize("d", [1.5, 2.5, np.float64(2.5)])
+    @pytest.mark.parametrize("d", [1.5, 2.1, 2.5, np.float64(2.1), np.float64(2.5)])
     @pytest.mark.parametrize("simple", [False, 0])
-    def test_d15_d25_reject_simple_false(self, karate, d, simple):
-        """Check that d=1.5 and d=2.5 with simple=False raise ValueError."""
+    def test_rewiring_d_reject_simple_false(self, karate, d, simple):
+        """Check that d=1.5, d=2.1 and d=2.5 with simple=False raise ValueError."""
         edges, _ = karate
-        msg = ("d=1.5 and d=2.5 support only simple=True, because the degree-dependent "
-               "clustering coefficient c(k) is defined for simple graphs.")
+        msg = ("d=1.5, d=2.1 and d=2.5 support only simple=True, because the rewiring toward "
+               "the clustering coefficients (c(k) for d=1.5 and d=2.5, the average clustering "
+               "coefficient for d=2.1) is implemented for simple graphs.")
         with pytest.raises(ValueError, match=re.escape(msg)):
             dk_series.randomize(edges, d=d, seed=0, simple=simple)
 
@@ -823,9 +879,10 @@ class TestSimpleInputCheck:
         else:
             assert "simple=False" not in msg
 
-    @pytest.mark.parametrize("d", [2, 2.5])
+    @pytest.mark.parametrize("d", [2, 2.1, 2.5])
     def test_message_in_full(self, d):
-        """Check the whole message for a non-simple input, with the hint line for d=2 and without it for d=2.5."""
+        """Check the whole message for a non-simple input, with the hint line for d=2 and without it for d=2.1
+        and d=2.5."""
         expected = (
             "The input is not a simple graph: it contains 2 self-loop(s) and 1 duplicate edge(s) "
             "(an edge listed more than once; 'u v' and 'v u' count as the same edge). simple=True "
@@ -941,9 +998,9 @@ class TestReturnInfo:
         assert info["log_weight"] is None
 
     @pytest.mark.parametrize("network_name", NETWORKS)
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_info_rewiring(self, network_name, d):
-        """Check info for d=1.5 and d=2.5: distances and counts of the rewiring stage."""
+        """Check info for d=1.5, d=2.1 and d=2.5: distances and counts of the rewiring stage."""
         edges, _ = load_network(network_name)
         _, info = rand_cached(network_name, d, True)
         R = 500 * len(edges)
@@ -1017,9 +1074,9 @@ class TestMixingCoeff:
         assert _core._count(coeff, 100) == 29
         assert _core._count(np.float32(0.7), 10) == 7
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_no_log_weight_for_rewiring(self, karate, d):
-        """Check that d=1.5 and d=2.5 return no log_weight, also with mixing_coeff=0."""
+        """Check that d=1.5, d=2.1 and d=2.5 return no log_weight, also with mixing_coeff=0."""
         edges, _ = karate
         _, info = dk_series.randomize(edges, d=d, seed=0, mixing_coeff=0, rewiring_coeff=5,
                                       return_info=True)
@@ -1174,7 +1231,7 @@ SMALL_GRAPHS = {
 
 class TestSmallGraphs:
     @pytest.mark.parametrize("name", list(SMALL_GRAPHS))
-    @pytest.mark.parametrize("d", [1, 1.5, 2, 2.5])
+    @pytest.mark.parametrize("d", [1, 1.5, 2, 2.1, 2.5])
     def test_returns_input_graph(self, capsys, name, d):
         """Check that graphs whose realization is unique return at once, with a warning if no pair can be swapped."""
         edges = np.array(SMALL_GRAPHS[name], dtype=np.int64)
@@ -1201,7 +1258,7 @@ class TestSmallGraphs:
             assert caught[0].filename == __file__
 
     @pytest.mark.parametrize("name", list(SMALL_GRAPHS))
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     @pytest.mark.parametrize("mixing_coeff", [100, 0])
     def test_strict_stops_at_start(self, capsys, name, d, mixing_coeff):
         """Check 'strict' on graphs whose realization is unique: 'tolerance' before any attempt, and the
@@ -1257,11 +1314,11 @@ class TestDrawCap:
         assert is_simple(out) == (0, 0)
         assert np.array_equal(node_degrees(out, N), deg)
 
-    @pytest.mark.parametrize("kernel", ["rewiring_loop_d15", "rewiring_loop_d25"])
+    @pytest.mark.parametrize("kernel", REWIRING_KERNELS)
     @pytest.mark.parametrize("method", [_numba_core.METHOD_GREEDY, _numba_core.METHOD_ANNEALING])
     def test_rewiring_loop_stops_at_cap(self, kernel, method):
         """Check that the rewiring kernels stop with STATUS_MAX_DRAWS when max_draws pair draws have been made."""
-        N, deg, k_size, coeff, tri = kernel_inputs(STAR_PLUS_EDGE)
+        N, deg, k_size, coeff, tri = kernel_inputs_for(kernel, STAR_PLUS_EDGE)
         result = getattr(_numba_core, kernel)(N, STAR_PLUS_EDGE, deg, tri, coeff, k_size, 1, 1000, 10,
                                               method, -1.0, 10)
         out, _, _, _, n_att, n_acc, status = result
@@ -1269,7 +1326,7 @@ class TestDrawCap:
         assert 0 <= n_acc <= n_att <= 10
         assert np.array_equal(node_degrees(out, N), deg)
 
-    @pytest.mark.parametrize("d", [1, 1.5, 2, 2.5])
+    @pytest.mark.parametrize("d", [1, 1.5, 2, 2.1, 2.5])
     def test_randomize_warns_at_cap(self, karate, monkeypatch, d):
         """Check the warning and the stop reason 'max_attempts' when the cap is reached (cap factor set to 0)."""
         monkeypatch.setattr(_core, "DRAW_CAP_FACTOR", 0)
@@ -1286,11 +1343,11 @@ class TestDrawCap:
         assert info["n_attempts"] == 0
         assert np.array_equal(node_degrees(out, len(node_map)), node_degrees(edges, len(node_map)))
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     @pytest.mark.parametrize("method", ["strict", "greedy"])
     def test_cap_in_the_mixing_of_the_starting_graph(self, capsys, d, method):
-        """Check that d=1.5 and d=2.5 warn when the mixing that draws the starting graph reaches the cap,
-        and that stop_reason describes the rewiring."""
+        """Check that d=1.5, d=2.1 and d=2.5 warn when the mixing that draws the starting graph reaches the
+        cap, and that stop_reason describes the rewiring."""
         M = len(STAR300_PLUS_EDGE)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -1314,19 +1371,19 @@ class TestDrawCap:
 
 
 # -----------------------------------------------------------------------
-# Rewiring (d = 1.5, 2.5)
+# Rewiring (d = 1.5, 2.1, 2.5)
 # -----------------------------------------------------------------------
 
 class TestRewiring:
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_two_k4_greedy_reaches_zero(self, d):
         """Check that greedy rewiring of two disjoint K4 reaches D = 0 for seeds 0 to 9."""
         for seed in range(10):
             out, info = dk_series.randomize(TWO_K4, d=d, seed=seed, return_info=True)
             assert info["final_distance"] == 0.0, f"seed {seed}: D = {info['final_distance']}"
-            assert dk_series.compare(TWO_K4, out, verbose=False)["ddcc_l1"] == 0.0
+            assert dk_series.compare(TWO_K4, out, verbose=False)[DIST_KEY[d]] == 0.0
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_two_k4_strict_stops_early(self, d):
         """Check that 'strict' on two disjoint K4 stops with 'tolerance' at D = 0 before R attempts."""
         R = 500 * len(TWO_K4)
@@ -1336,25 +1393,26 @@ class TestRewiring:
             assert info["final_distance"] == 0.0
             assert info["n_attempts"] < R
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     @pytest.mark.parametrize("method", ["greedy", "strict", "annealing"])
     def test_methods_keep_constraints(self, karate, d, method):
-        """Check that each method keeps degrees (JDM for d=2.5) and simplicity; greedy and strict keep D from rising."""
+        """Check that each method keeps degrees (JDM for d=2.1 and d=2.5) and simplicity; greedy and strict keep
+        D from rising."""
         edges, node_map = karate
         N = len(node_map)
         out, info = rand_cached("karate", d, True, method=method, rewiring_coeff=50)
         assert is_simple(out) == (0, 0)
         assert np.array_equal(node_degrees(out, N), node_degrees(edges, N))
-        if d == 2.5:
+        if d in (2.1, 2.5):
             assert jdm_counts(out, N) == jdm_counts(edges, N)
         assert info["stop_reason"] in STOP_REASONS
         assert 0 <= info["n_accepted"] <= info["n_attempts"] <= 50 * len(edges)
         if method in ("greedy", "strict"):
             assert info["final_distance"] <= info["initial_distance"]
-        ddcc = dk_series.compare(edges, out, verbose=False)["ddcc_l1"]
-        assert info["final_distance"] == ddcc
+        distance = dk_series.compare(edges, out, verbose=False)[DIST_KEY[d]]
+        assert info["final_distance"] == distance
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     @pytest.mark.parametrize("method", ["greedy", "strict", "annealing"])
     def test_methods_reproducible(self, karate, d, method):
         """Check that each method gives the same output and info for the same seed."""
@@ -1365,38 +1423,50 @@ class TestRewiring:
         assert np.array_equal(out1, out2)
         assert info1 == info2
 
+    @pytest.mark.parametrize("d", REWIRING_D)
+    def test_default_method_is_annealing(self, karate, d):
+        """Check that the default method is 'annealing': without method, the output and info equal those of
+        method='annealing'."""
+        assert inspect.signature(dk_series.randomize).parameters["method"].default == "annealing"
+        edges, _ = karate
+        out1, info1 = rand_cached("karate", d, True, method="annealing", rewiring_coeff=50)
+        out2, info2 = dk_series.randomize(edges, d=d, seed=0, rewiring_coeff=50, return_info=True)
+        assert np.array_equal(out1, out2)
+        assert info1 == info2
+
     @pytest.mark.parametrize("network_name", NETWORKS)
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_final_distance_matches_compare(self, network_name, d):
-        """Check that the final D in info equals compare()['ddcc_l1'] exactly and is below the initial D."""
+        """Check that the final D in info equals compare()['ddcc_l1'] (d=1.5 and d=2.5) or
+        compare()['avg_cc_l1'] (d=2.1) exactly and is below the initial D."""
         edges, _ = load_network(network_name)
         rand, info = rand_cached(network_name, d, True)
-        ddcc = dk_series.compare(edges, rand, verbose=False)["ddcc_l1"]
-        assert info["final_distance"] == ddcc
+        distance = dk_series.compare(edges, rand, verbose=False)[DIST_KEY[d]]
+        assert info["final_distance"] == distance
         assert info["final_distance"] < info["initial_distance"]
 
     @pytest.mark.parametrize("network_name", ["karate", "dolphins"])
-    @pytest.mark.parametrize("d_start,d", [(1, 1.5), (2, 2.5)])
+    @pytest.mark.parametrize("d_start,d", [(1, 1.5), (2, 2.1), (2, 2.5)])
     def test_initial_graph_is_mixed_output(self, network_name, d_start, d):
-        """Check that the initial D of d=1.5 (d=2.5) is the D of the d=1 (d=2) output for the same seed."""
+        """Check that the initial D of d=1.5 (d=2.1, d=2.5) is the D of the d=1 (d=2) output for the same seed."""
         edges, _ = load_network(network_name)
         start, _ = rand_cached(network_name, d_start, True)
         _, info = rand_cached(network_name, d, True)
-        ddcc = dk_series.compare(edges, start, verbose=False)["ddcc_l1"]
-        assert info["initial_distance"] == ddcc
+        distance = dk_series.compare(edges, start, verbose=False)[DIST_KEY[d]]
+        assert info["initial_distance"] == distance
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_no_rewiring_attempts(self, karate, d):
         """Check that rewiring_coeff=0 makes no attempt and returns the initial graph."""
         edges, _ = karate
         out, info = dk_series.randomize(edges, d=d, seed=3, rewiring_coeff=0, return_info=True)
-        start = dk_series.randomize(edges, d=1 if d == 1.5 else 2, seed=3)
+        start = dk_series.randomize(edges, d=START_D[d], seed=3)
         assert info["stop_reason"] == "max_attempts"
         assert info["n_attempts"] == 0 and info["n_accepted"] == 0
         assert info["final_distance"] == info["initial_distance"]
         assert np.array_equal(out, start)
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_triangle_free_input(self, d):
         """Check D for an input without triangles: 0.0 for an output without triangles and inf otherwise."""
         initial = []
@@ -1405,17 +1475,17 @@ class TestRewiring:
             assert info["initial_distance"] in (0.0, math.inf)
             initial.append(info["initial_distance"])
             assert info["final_distance"] == 0.0
-            assert dk_series.compare(K33, out, verbose=False)["ddcc_l1"] == 0.0
+            assert dk_series.compare(K33, out, verbose=False)[DIST_KEY[d]] == 0.0
         assert math.inf in initial
 
     # The tests below call the rewiring kernels directly, with karate as the target.
 
-    @pytest.mark.parametrize("kernel", ["rewiring_loop_d15", "rewiring_loop_d25"])
+    @pytest.mark.parametrize("kernel", REWIRING_KERNELS)
     @pytest.mark.parametrize("seed", range(3))
     def test_greedy_accepts_swaps_that_keep_d(self, kernel, seed):
         """Check that 'greedy' started at the target (D = 0) accepts swaps that keep D = 0 and moves the graph."""
         edges = kernel_karate()
-        N, deg, k_size, coeff, tri = kernel_inputs(edges)
+        N, deg, k_size, coeff, tri = kernel_inputs_for(kernel, edges)
         out, dist0, dist1, _, n_att, n_acc, status = getattr(_numba_core, kernel)(
             N, edges, deg, tri, coeff, k_size, seed, 2000, 0, _numba_core.METHOD_GREEDY, -1.0, BIG)
         assert dist0 == dist1 == 0.0
@@ -1423,13 +1493,13 @@ class TestRewiring:
         assert n_acc > 0
         assert edge_set(out) != edge_set(edges)
 
-    @pytest.mark.parametrize("kernel,d_start", [("rewiring_loop_d15", 1), ("rewiring_loop_d25", 2)])
+    @pytest.mark.parametrize("kernel,d_start", KERNEL_START)
     @pytest.mark.parametrize("method", [_numba_core.METHOD_GREEDY, _numba_core.METHOD_STRICT])
     def test_acceptance_rule_step_by_step(self, kernel, d_start, method):
         """Check each of 300 attempts: n_accepted grows exactly when the graph changes; 'strict' accepts
         only swaps that decrease D, 'greedy' also swaps that keep it."""
         edges = kernel_karate()
-        N, deg, k_size, coeff, tri = kernel_inputs(edges)
+        N, deg, k_size, coeff, tri = kernel_inputs_for(kernel, edges)
         start = kernel_start(d_start)
         loop = getattr(_numba_core, kernel)
         # Without tol, the first R attempts of 'greedy' and 'strict' do not depend on R, so the
@@ -1452,13 +1522,13 @@ class TestRewiring:
         if method == _numba_core.METHOD_GREEDY:
             assert n_kept > 0
 
-    @pytest.mark.parametrize("kernel", ["rewiring_loop_d15", "rewiring_loop_d25"])
+    @pytest.mark.parametrize("kernel", REWIRING_KERNELS)
     @pytest.mark.parametrize("seed", range(3))
     def test_annealing_moves_uphill_cools_and_restores(self, kernel, seed):
         """Check 'annealing' started at the target (D = 0): it accepts swaps that raise D, fewer of them as
         it cools, and returns to D = 0."""
         edges = kernel_karate()
-        N, deg, k_size, coeff, tri = kernel_inputs(edges)
+        N, deg, k_size, coeff, tri = kernel_inputs_for(kernel, edges)
         loop = getattr(_numba_core, kernel)
         R = 2000
         greedy = loop(N, edges, deg, tri, coeff, k_size, seed, R, 0, _numba_core.METHOD_GREEDY,
@@ -1467,21 +1537,22 @@ class TestRewiring:
                       -1.0, BIG)
         assert (anneal[4], anneal[6]) == (R, _numba_core.STATUS_MAX_ATTEMPTS)
         # 'greedy' accepts only the swaps that keep D = 0; 'annealing' also accepts swaps that
-        # raise D (at least 2.9 times as many accepted swaps for seeds 0-19).
+        # raise D (at least 2.6 times as many accepted swaps for seeds 0-19).
         assert anneal[5] >= 2 * greedy[5]
         # The best state (D = 0) is restored at attempt floor(0.9 R), and the greedy rule of
         # the remaining attempts keeps D = 0.
         assert anneal[2] == 0.0
-        # Cooling from T0 to T0 / 1000 (karate, seeds 0-19): 9.6-13.4% (d = 1.5) and
-        # 16.1-20.1% (d = 2.5) of the attempts are accepted, against more than 36% at the
-        # constant temperature T0. The bound 30% is set from these observations.
+        # Cooling from T0 to T0 / 1000 (karate, seeds 0-19): 9.6-13.4% (d = 1.5),
+        # 14.3-19.6% (d = 2.1) and 16.1-20.1% (d = 2.5) of the attempts are accepted, against
+        # more than 36% at the constant temperature T0. The bound 30% is set from these
+        # observations.
         assert anneal[5] <= 0.3 * R
 
-    @pytest.mark.parametrize("kernel", ["rewiring_loop_d15", "rewiring_loop_d25"])
+    @pytest.mark.parametrize("kernel", REWIRING_KERNELS)
     def test_no_swap_accepted_at_a_strict_minimum(self, kernel):
         """Check that n_accepted is 0 when every swap would create a multi-edge or raise D (two K4 started
         at D = 0, 'greedy')."""
-        N, deg, k_size, coeff, tri = kernel_inputs(TWO_K4)
+        N, deg, k_size, coeff, tri = kernel_inputs_for(kernel, TWO_K4)
         out, dist0, dist1, _, n_att, n_acc, status = getattr(_numba_core, kernel)(
             N, TWO_K4, deg, tri, coeff, k_size, 3, 1000, 0, _numba_core.METHOD_GREEDY, -1.0, BIG)
         assert (n_att, n_acc, status) == (1000, 0, _numba_core.STATUS_MAX_ATTEMPTS)
@@ -1490,7 +1561,7 @@ class TestRewiring:
 
 
 # -----------------------------------------------------------------------
-# tol (d = 1.5, 2.5)
+# tol (d = 1.5, 2.1, 2.5)
 # -----------------------------------------------------------------------
 
 def initial_distance(edges, d, seed, mixing_coeff):
@@ -1501,7 +1572,7 @@ def initial_distance(edges, d, seed, mixing_coeff):
 
 
 class TestTolerance:
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     @pytest.mark.parametrize("method", ["greedy", "annealing"])
     def test_band_from_start(self, karate, d, method):
         """Check that tol at the initial D gives mixing_coeff x M attempts in the band and 'tolerance' (R larger)."""
@@ -1515,7 +1586,7 @@ class TestTolerance:
         assert info["n_attempts"] == 10 * M
         assert info["final_distance"] <= tol
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     @pytest.mark.parametrize("method", ["greedy", "annealing"])
     def test_band_cut_by_R(self, karate, d, method):
         """Check that the stop reason is 'max_attempts' when R runs out inside the band."""
@@ -1528,12 +1599,12 @@ class TestTolerance:
         assert info["n_attempts"] == 5 * M
         assert info["final_distance"] <= tol
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_strict_stops_at_start(self, karate, d):
         """Check that 'strict' with tol equal to the initial D makes no attempt and returns the initial graph."""
         edges, _ = karate
         tol = initial_distance(edges, d, 3, 10)
-        start = dk_series.randomize(edges, d=1 if d == 1.5 else 2, seed=3, mixing_coeff=10)
+        start = dk_series.randomize(edges, d=START_D[d], seed=3, mixing_coeff=10)
         out, info = dk_series.randomize(edges, d=d, seed=3, mixing_coeff=10, tol=tol,
                                         method="strict", return_info=True)
         assert info["stop_reason"] == "tolerance"
@@ -1541,16 +1612,18 @@ class TestTolerance:
         assert info["final_distance"] == info["initial_distance"] == tol
         assert np.array_equal(out, start)
 
+    @pytest.mark.parametrize("d", [2.1, 2.5])
     @pytest.mark.parametrize("method", ["greedy", "strict", "annealing"])
-    def test_tol_zero_on_two_k4(self, method):
-        """Check that tol=0 on two disjoint K4 (d=2.5) stops with 'tolerance' at a final D of exactly 0.0."""
+    def test_tol_zero_on_two_k4(self, d, method):
+        """Check that tol=0 on two disjoint K4 (d=2.1 and d=2.5) stops with 'tolerance' at a final D of
+        exactly 0.0."""
         for seed in range(5):
-            _, info = dk_series.randomize(TWO_K4, d=2.5, seed=seed, tol=0, method=method,
+            _, info = dk_series.randomize(TWO_K4, d=d, seed=seed, tol=0, method=method,
                                           return_info=True)
             assert info["stop_reason"] == "tolerance"
             assert info["final_distance"] == 0.0
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     @pytest.mark.parametrize("method", ["greedy", "strict", "annealing"])
     def test_unreached_tol(self, karate, d, method):
         """Check that a tol that is not reached gives 'max_attempts' after R attempts."""
@@ -1561,7 +1634,7 @@ class TestTolerance:
         assert info["n_attempts"] == len(edges)
         assert info["final_distance"] > 0
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_mixing_coeff_zero_stops_at_band(self, karate, d):
         """Check that with mixing_coeff=0, greedy stops as soon as D <= tol."""
         edges, _ = karate
@@ -1575,7 +1648,7 @@ class TestTolerance:
         assert 0 < info["n_attempts"] < 500 * len(edges)
         assert info["final_distance"] <= d0 / 2
 
-    @pytest.mark.parametrize("d", [1.5, 2.5])
+    @pytest.mark.parametrize("d", REWIRING_D)
     def test_triangle_free_band(self, d):
         """Check that for an input without triangles the band is reached when no triangle is left."""
         for seed in range(5):
@@ -1585,13 +1658,13 @@ class TestTolerance:
 
     # The tests below call the rewiring kernels directly, with karate as the target.
 
-    @pytest.mark.parametrize("kernel,d_start", [("rewiring_loop_d15", 1), ("rewiring_loop_d25", 2)])
+    @pytest.mark.parametrize("kernel,d_start", KERNEL_START)
     @pytest.mark.parametrize("method", [_numba_core.METHOD_GREEDY, _numba_core.METHOD_ANNEALING])
     def test_band_entered_during_the_run(self, kernel, d_start, method):
         """Check that a band entered after some attempts adds exactly n_mix attempts; the attempt that
         enters it is not counted."""
         edges = kernel_karate()
-        N, deg, k_size, coeff, tri = kernel_inputs(edges)
+        N, deg, k_size, coeff, tri = kernel_inputs_for(kernel, edges)
         start = kernel_start(d_start)
         loop = getattr(_numba_core, kernel)
         # With R = 0, the kernel returns the distance of the starting graph.
@@ -1607,13 +1680,14 @@ class TestTolerance:
         assert r0[2] / norm <= tol and r37[2] / norm <= tol
 
     @pytest.mark.parametrize("kernel,jdm,d_start", [("rewiring_loop_d15", 0, 1),
+                                                    ("rewiring_loop_d21", 1, 2),
                                                     ("rewiring_loop_d25", 1, 2)])
     @pytest.mark.parametrize("method", [_numba_core.METHOD_GREEDY, _numba_core.METHOD_ANNEALING])
     def test_band_accepts_every_swap_inside_it(self, kernel, jdm, d_start, method):
         """Check that inside a band that holds every graph the rewiring accepts every swap that keeps the
         graph simple, as mixing_loop does."""
         edges = kernel_karate()
-        N, deg, k_size, coeff, tri = kernel_inputs(edges)
+        N, deg, k_size, coeff, tri = kernel_inputs_for(kernel, edges)
         start = kernel_start(d_start)
         # tol = 1e9 holds every graph, so the run starts inside the band; it then draws the
         # same random numbers as mixing_loop with the same seed.
@@ -1622,6 +1696,197 @@ class TestTolerance:
         m = _numba_core.mixing_loop(N, start, deg, 9, 3000, jdm, BIG)
         assert (r[4], r[6]) == (3000, _numba_core.STATUS_TOLERANCE)
         assert np.array_equal(r[0], m[0]) and r[5] == m[2]
+
+
+# -----------------------------------------------------------------------
+# d = 2.1: joint degree matrix and average clustering coefficient
+# -----------------------------------------------------------------------
+
+def crafted_target(tri, differences):
+    """A copy of the triangle counts tri with differences[k] added to tri[k]."""
+    target = np.array(tri, dtype=np.int64)
+    for k, diff in differences.items():
+        target[k] += diff
+    assert target.min() >= 0
+    return target
+
+
+class TestD21:
+    @pytest.mark.parametrize("network_name", NETWORKS)
+    def test_distances_equal_compare(self, network_name):
+        """Check that the initial and final D of d=2.1 equal compare()['avg_cc_l1'] exactly, for the starting
+        graph (the d=2 output for the same seed) and for the output."""
+        edges, _ = load_network(network_name)
+        start, _ = rand_cached(network_name, 2)
+        out, info = rand_cached(network_name, 2.1)
+        assert info["initial_distance"] == dk_series.compare(edges, start, verbose=False)["avg_cc_l1"]
+        assert info["final_distance"] == dk_series.compare(edges, out, verbose=False)["avg_cc_l1"]
+
+    @pytest.mark.parametrize("network_name", NETWORKS)
+    def test_distance_is_relative_difference_of_average_clustering(self, network_name):
+        """Check that D of d=2.1 is |c_avg' - c_avg| / c_avg with c_avg from networkx.average_clustering, for
+        the starting graph, a graph rewired by 'strict' until D <= D_initial / 2, and the output."""
+        nx = pytest.importorskip("networkx")
+        edges, node_map = load_network(network_name)
+        N = len(node_map)
+        c_in = nx.average_clustering(dk_series.to_networkx(edges, N=N))
+
+        def nx_distance(graph):
+            return abs(nx.average_clustering(dk_series.to_networkx(graph, N=N)) - c_in) / c_in
+
+        start, _ = rand_cached(network_name, 2)
+        out, info = rand_cached(network_name, 2.1)
+        tol = info["initial_distance"] / 2
+        half, info_half = rand_cached(network_name, 2.1, method="strict", tol=tol)
+        assert info_half["stop_reason"] == "tolerance" and info_half["final_distance"] <= tol
+        # The starting graphs have D >= 0.04 (seed 0); the observed relative errors are below 1e-14.
+        assert info["initial_distance"] == pytest.approx(nx_distance(start), rel=1e-12)
+        # D is the difference c_avg' - c_avg divided by c_avg. When D is small, the difference loses
+        # relative precision in both computations, so the error is bounded relative to c_avg
+        # (absolute error of D) instead of relative to D; the observed errors are below 1e-15.
+        for graph, distance in [(start, info["initial_distance"]), (half, info_half["final_distance"]),
+                                (out, info["final_distance"])]:
+            assert abs(distance - nx_distance(graph)) <= 1e-12
+
+    @pytest.mark.parametrize("R", [0, 10, 300, 3000])
+    def test_kernel_distance_is_absolute_value_of_signed_sum(self, R):
+        """Check that rewiring_loop_d21 returns dist = |sum_k w_k (T*_k - T_k)| and norm = sum_k w_k T*_k
+        bitwise, with w_k = 2 / (k (k - 1)) and the sums in increasing k, for the starting graph and the
+        output (karate as the target)."""
+        edges = kernel_karate()
+        N, deg, k_size, coeff, tri = kernel_inputs(edges, avg_cc=True)
+        for k in range(2, k_size):
+            assert coeff[k] in (0.0, 2.0 / (k * (k - 1)))
+        start = kernel_start(2)
+        out, dist0, dist1, norm, n_att, _, _ = _numba_core.rewiring_loop_d21(
+            N, start, deg, tri, coeff, k_size, 4, R, 0, _numba_core.METHOD_GREEDY, -1.0, BIG)
+        assert n_att == R
+        tri_start = _numba_core.triangles_per_class(N, start, deg, k_size)
+        tri_out = _numba_core.triangles_per_class(N, out, deg, k_size)
+        assert dist0 == avg_cc_dist(tri, tri_start, coeff)
+        assert dist1 == avg_cc_dist(tri, tri_out, coeff)
+        expected_norm = 0.0
+        for k in range(2, k_size):
+            expected_norm += coeff[k] * int(tri[k])
+        assert norm == expected_norm
+        if R >= 300:
+            # The output has classes above and below the target, so the signed sum is much
+            # smaller than the sum of the absolute values of its terms.
+            abs_sum = sum(coeff[k] * abs(int(tri[k]) - int(tri_out[k])) for k in range(2, k_size))
+            assert dist1 < abs_sum / 10
+
+    def test_strict_stops_at_start_when_dist_is_zero(self):
+        """Check that 'strict' of d=2.1 makes no attempt when dist evaluates to 0.0 while the triangle counts
+        differ from the (crafted) target, whereas the per-class distance of d=2.5 does not stop there."""
+        # w_2 * 1 + w_3 * (-3) = 1.0 + (1/3) * (-3) evaluates to exactly 0.0
+        assert 0.0 + (2.0 / (2 * 1)) * 1 + (2.0 / (3 * 2)) * (-3) == 0.0
+        start = kernel_start(2)
+        N, deg, k_size, coeff, tri_start = kernel_inputs(start, avg_cc=True)
+        _, _, _, coeff_ck, _ = kernel_inputs(start)
+        target = crafted_target(tri_start, {2: 1, 3: -3})
+        assert avg_cc_dist(target, tri_start, coeff) == 0.0
+        out, dist0, dist1, _, n_att, n_acc, status = _numba_core.rewiring_loop_d21(
+            N, start, deg, target, coeff, k_size, 0, 1000, 0, _numba_core.METHOD_STRICT, -1.0, BIG)
+        assert (n_att, n_acc, status) == (0, 0, _numba_core.STATUS_TOLERANCE)
+        assert dist0 == dist1 == 0.0
+        assert np.array_equal(out, start)
+        r = _numba_core.rewiring_loop_d25(N, start, deg, target, coeff_ck, k_size, 0, 1000, 0,
+                                          _numba_core.METHOD_STRICT, -1.0, BIG)
+        assert r[1] > 0.0
+        assert (r[4], r[6]) == (1000, _numba_core.STATUS_MAX_ATTEMPTS)
+
+    def test_strict_stops_when_a_swap_makes_dist_zero(self):
+        """Check that 'strict' of d=2.1 stops as soon as an accepted swap makes dist evaluate to 0.0 while the
+        triangle counts differ from the (crafted) target."""
+        start = kernel_start(2)
+        N, deg, k_size, coeff, tri_start = kernel_inputs(start, avg_cc=True)
+        # mixing_loop and rewiring_loop draw the same pairs from the same seed. Find a seed whose
+        # first attempt applies a swap that changes the average clustering coefficient.
+        for seed in range(20):
+            after, _, n_acc, _ = _numba_core.mixing_loop(N, start, deg, seed, 1, 1, BIG)
+            tri_after = _numba_core.triangles_per_class(N, after, deg, k_size)
+            if n_acc == 1 and avg_cc_dist(tri_after, tri_start, coeff) > 0.0:
+                break
+        else:
+            pytest.fail("no seed in 0..19 gives a first swap that changes the average clustering")
+        # The graph after this swap has dist = 0.0 for the target, and the starting graph has not.
+        target = crafted_target(tri_after, {2: 1, 3: -3})
+        assert avg_cc_dist(target, tri_after, coeff) == 0.0
+        assert avg_cc_dist(target, tri_start, coeff) > 0.0
+        out, dist0, dist1, _, n_att, n_acc, status = _numba_core.rewiring_loop_d21(
+            N, start, deg, target, coeff, k_size, seed, 1000, 0, _numba_core.METHOD_STRICT, -1.0, BIG)
+        assert (n_att, n_acc, status) == (1, 1, _numba_core.STATUS_TOLERANCE)
+        assert dist0 > 0.0 and dist1 == 0.0
+        assert np.array_equal(out, after)
+        assert not np.array_equal(_numba_core.triangles_per_class(N, out, deg, k_size), target)
+
+    def test_rounding_when_average_clustering_matches_exactly(self):
+        """Check a starting graph whose c_avg equals the (crafted) target in exact arithmetic but whose dist is a
+        rounding error: 'strict' does not stop at the start without tol (-1.0 in the kernel) or with tol=0,
+        and stops there with tol=1e-12."""
+        # w_2 * 1 + w_3 * (-2) + w_4 * (-2) = 1 - 2/3 - 1/3 = 0, but the floating-point sum is not 0.0
+        assert Fraction(1) - 2 * Fraction(1, 3) - 2 * Fraction(1, 6) == 0
+        start = kernel_start(2)
+        N, deg, k_size, coeff, tri_start = kernel_inputs(start, avg_cc=True)
+        target = crafted_target(tri_start, {2: 1, 3: -2, 4: -2})
+        dist = avg_cc_dist(target, tri_start, coeff)
+        assert 0.0 < dist < 1e-15
+        for tol, stops in [(-1.0, False), (0.0, False), (1e-12, True)]:
+            r = _numba_core.rewiring_loop_d21(N, start, deg, target, coeff, k_size, 0, 100, 0,
+                                              _numba_core.METHOD_STRICT, tol, BIG)
+            assert r[1] == dist
+            if stops:
+                assert (r[4], r[6]) == (0, _numba_core.STATUS_TOLERANCE)
+            else:
+                assert r[4] > 0
+
+    def test_annealing_temperature_uses_average_clustering(self):
+        """Check that 'annealing' of d=2.1 depends on the target only through its average clustering
+        coefficient, the initial temperature included: started at karate, a (crafted) target with T*_2 - 10
+        and T*_3 + 30 (w_2 * 10 = w_3 * 30, so c_avg is the same) accepts as many swaps as karate itself."""
+        edges = kernel_karate()
+        N, deg, k_size, coeff, tri = kernel_inputs(edges, avg_cc=True)
+        target = crafted_target(tri, {2: -10, 3: 30})
+        assert avg_cc_dist(target, tri, coeff) == 0.0
+        for seed in range(5):
+            plain, crafted = [
+                _numba_core.rewiring_loop_d21(N, edges, deg, t, coeff, k_size, seed, 2000, 0,
+                                              _numba_core.METHOD_ANNEALING, -1.0, BIG)
+                for t in (tri, target)]
+            # Both targets give each graph the same dist (up to rounding), hence the same temperature
+            # (T0 = 1.64-1.72 for seeds 0-9) and acceptance rule (observed: the same output for seeds
+            # 0-9). A temperature estimated from the per-class distance sum_k w_k |T*_k - T_k| (20 at
+            # the start with the crafted target) is about 17 times higher (T0 = 28.9) and accepts
+            # about twice as many swaps (2.0-2.4 times for seeds 0-9).
+            assert crafted[5] <= 1.25 * plain[5]
+
+    @pytest.mark.parametrize("mixing_coeff", [100, 0])
+    def test_same_starting_graph_as_d25(self, karate, mixing_coeff):
+        """Check that with the same seed and mixing_coeff, d=2.1 and d=2.5 start the rewiring from the same
+        graph (returned by rewiring_coeff=0; both samples of num=2 are compared), that for the first sample
+        this graph is the output of d=2, and that the initial D of d=2.1 and d=2.5 are those of this graph
+        also when they rewire it."""
+        edges, _ = karate
+        for seed in range(3):
+            out21, info21 = dk_series.randomize(edges, d=2.1, seed=seed, num=2, rewiring_coeff=0,
+                                                mixing_coeff=mixing_coeff, return_info=True)
+            out25, info25 = dk_series.randomize(edges, d=2.5, seed=seed, num=2, rewiring_coeff=0,
+                                                mixing_coeff=mixing_coeff, return_info=True)
+            for a, b, i21, i25 in zip(out21, out25, info21, info25):
+                assert np.array_equal(a, b)
+                result = dk_series.compare(edges, a, verbose=False)
+                assert i21["initial_distance"] == i21["final_distance"] == result["avg_cc_l1"]
+                assert i25["initial_distance"] == i25["final_distance"] == result["ddcc_l1"]
+            start = dk_series.randomize(edges, d=2, seed=seed, mixing_coeff=mixing_coeff)
+            assert np.array_equal(out21[0], start)
+            result = dk_series.compare(edges, start, verbose=False)
+            out, info = dk_series.randomize(edges, d=2.1, seed=seed, rewiring_coeff=5,
+                                            mixing_coeff=mixing_coeff, return_info=True)
+            assert info["initial_distance"] == result["avg_cc_l1"]
+            assert info["n_accepted"] > 0 and not np.array_equal(out, start)
+            _, info = dk_series.randomize(edges, d=2.5, seed=seed, rewiring_coeff=5,
+                                          mixing_coeff=mixing_coeff, return_info=True)
+            assert info["initial_distance"] == result["ddcc_l1"]
 
 
 # -----------------------------------------------------------------------
@@ -1687,8 +1952,9 @@ class TestVerbose:
         dk_series.read_network(path, verbose=True)
         assert capsys.readouterr().out == "Network loaded: 34 nodes, 78 edges\n"
 
-    @pytest.mark.parametrize("d,label", [(0, "0"), (1, "1"), (1.5, "1.5"), (2, "2"), (2.5, "2.5"),
-                                         (2.0, "2"), (np.int64(1), "1"), (np.float64(2.5), "2.5")])
+    @pytest.mark.parametrize("d,label", [(0, "0"), (1, "1"), (1.5, "1.5"), (2, "2"), (2.1, "2.1"),
+                                         (2.5, "2.5"), (2.0, "2"), (np.int64(1), "1"),
+                                         (np.float64(2.1), "2.1"), (np.float64(2.5), "2.5")])
     def test_verbose_header(self, karate, capsys, d, label):
         """Check the header line printed for each sample with verbose=True."""
         edges, _ = karate
@@ -1701,14 +1967,14 @@ class TestVerbose:
 
     @pytest.mark.parametrize("d,simple,n_lines", [(0, True, 1), (0, False, 1), (1, False, 1),
                                                   (2, False, 1), (1, True, 2), (2, True, 2),
-                                                  (1.5, True, 4), (2.5, True, 4)])
+                                                  (1.5, True, 4), (2.1, True, 4), (2.5, True, 4)])
     def test_verbose_line_count(self, karate, capsys, d, simple, n_lines):
         """Check the number of lines printed for one sample with verbose=True."""
         edges, _ = karate
         dk_series.randomize(edges, d=d, seed=0, simple=simple, rewiring_coeff=1, verbose=True)
         assert len(capsys.readouterr().out.splitlines()) == n_lines
 
-    @pytest.mark.parametrize("d,label", [(1.5, "d=1.5"), (2.5, "d=2.5")])
+    @pytest.mark.parametrize("d,label", [(1.5, "d=1.5"), (2.1, "d=2.1"), (2.5, "d=2.5")])
     def test_verbose_mixing_and_rewiring_lines(self, karate, capsys, d, label):
         """Check the mixing and rewiring lines printed with verbose=True."""
         edges, _ = karate
@@ -1733,7 +1999,7 @@ class TestVerbose:
             "Mixing: 0 swap attempts, 0 accepted (max_attempts)",
         ]
 
-    @pytest.mark.parametrize("d,label", [(1.5, "d=1.5"), (2.5, "d=2.5")])
+    @pytest.mark.parametrize("d,label", [(1.5, "d=1.5"), (2.1, "d=2.1"), (2.5, "d=2.5")])
     def test_verbose_without_attempts(self, karate, capsys, d, label):
         """Check that the mixing and rewiring lines are printed also with mixing_coeff=0 and rewiring_coeff=0."""
         edges, _ = karate
@@ -1743,7 +2009,7 @@ class TestVerbose:
         assert capsys.readouterr().out.splitlines() == [
             f"--- Randomization 1/1 (d={label[2:]}) ---",
             "Mixing: 0 swap attempts, 0 accepted (max_attempts)",
-            f"Rewiring ({label}, method=greedy): up to 0 attempts",
+            f"Rewiring ({label}, method=annealing): up to 0 attempts",
             f"Rewiring stopped (max_attempts) after 0 attempts, 0 accepted; D = {D:.6f} "
             f"(initial {D:.6f})",
         ]
@@ -1754,15 +2020,18 @@ class TestVerbose:
 # -----------------------------------------------------------------------
 
 PATH10 = np.array([(i, i + 1) for i in range(9)], dtype=np.int64)
+# The paw graph (a triangle with a pendant edge) and the complete graph K4
+PAW = np.array([(0, 1), (1, 2), (0, 2), (2, 3)], dtype=np.int64)
+K4 = np.array([(a, b) for a in range(4) for b in range(a + 1, 4)], dtype=np.int64)
 
 
 class TestCompare:
     def test_compare_returns_expected_keys(self):
-        """Check the keys of the result of compare()."""
+        """Check the keys of the result of compare() and their order."""
         edges, _ = load_network("karate")
         rand, _ = rand_cached("karate", 2)
         result = dk_series.compare(edges, rand, verbose=False)
-        assert set(result) == {"degree_dist_l1", "jdm_l1", "ddcc_l1"}
+        assert list(result) == COMPARE_KEYS
 
     def test_compare_values_nonnegative(self):
         """Check that the distances are non-negative."""
@@ -1779,6 +2048,7 @@ class TestCompare:
         assert result["degree_dist_l1"] == pytest.approx(0.0, abs=1e-9)
         assert result["jdm_l1"] == pytest.approx(0.0, abs=1e-9)
         assert result["ddcc_l1"] == pytest.approx(0.0, abs=1e-9)
+        assert result["avg_cc_l1"] == 0.0
 
     def test_compare_multiple_returns_summary_and_list(self, karate):
         """Check the structure of the result of compare_multiple()."""
@@ -1786,7 +2056,8 @@ class TestCompare:
         rand_list = dk_series.randomize(edges, d=2, seed=0, num=5)
         summary, results = dk_series.compare_multiple(edges, rand_list, verbose=False)
         assert len(results) == 5
-        for key in ("degree_dist_l1", "jdm_l1", "ddcc_l1"):
+        assert list(summary) == COMPARE_KEYS
+        for key in COMPARE_KEYS:
             assert set(summary[key]) == {"mean", "std"}
 
     def test_compare_multiple_mean_zero_d2(self, karate):
@@ -1843,7 +2114,8 @@ class TestCompare:
             dk_series.compare(PATH10, bad, verbose=False)
 
     @pytest.mark.parametrize("network_name", ["karate", "dolphins", "netscience"])
-    @pytest.mark.parametrize("d,simple", [(0, True), (1, True), (1, False), (2, False), (2.5, True)])
+    @pytest.mark.parametrize("d,simple", [(0, True), (1, True), (1, False), (2, False), (2.1, True),
+                                          (2.5, True)])
     def test_compare_ddcc_matches_node_averages(self, network_name, d, simple):
         """Check that ddcc_l1 agrees with c(k) computed as the average local clustering per degree
         (multigraph outputs of simple=False included)."""
@@ -1859,6 +2131,92 @@ class TestCompare:
         ddcc = dk_series.compare(edges, rand, verbose=False)["ddcc_l1"]
         assert ddcc == pytest.approx(expected, rel=1e-12, abs=1e-15)
 
+    @pytest.mark.parametrize("network_name", ["karate", "dolphins", "netscience"])
+    @pytest.mark.parametrize("d,simple", [(0, True), (1, True), (1, False), (2, False), (2.1, True),
+                                          (2.5, True)])
+    def test_compare_avg_cc_matches_node_averages(self, network_name, d, simple):
+        """Check that avg_cc_l1 agrees with |c_avg' - c_avg| / c_avg, with c_avg the average of the local
+        clustering over all nodes (multigraph outputs of simple=False included)."""
+        edges, _ = load_network(network_name)
+        rand, _ = rand_cached(network_name, d, simple)
+        N = int(max(edges.max(), rand.max())) + 1
+        deg_o = _core._compute_degrees(N, edges)
+        deg_r = _core._compute_degrees(N, rand)
+        max_k = int(max(deg_o.max(), deg_r.max()))
+        c_o, N_k_o = _core._compute_ddcc(N, edges, deg_o, max_k)
+        c_r, N_k_r = _core._compute_ddcc(N, rand, deg_r, max_k)
+        c_avg_o = float(np.sum(N_k_o * c_o)) / N
+        c_avg_r = float(np.sum(N_k_r * c_r)) / N
+        expected = abs(c_avg_r - c_avg_o) / c_avg_o
+        avg_cc = dk_series.compare(edges, rand, verbose=False)["avg_cc_l1"]
+        # avg_cc_l1 is a difference of two averages divided by c_avg; the outputs of d=2.1 and
+        # d=2.5 make it small, so the error is bounded relative to c_avg (observed: below 1e-15).
+        assert abs(avg_cc - expected) <= 1e-12
+        if expected > 0.1:
+            assert avg_cc == pytest.approx(expected, rel=1e-12)
+
+    def test_compare_avg_cc_example(self):
+        """Check avg_cc_l1 on a small example: the paw graph has c_avg = (1 + 1 + 1/3 + 0) / 4 = 7/12 and K4
+        has c_avg = 1, so avg_cc_l1 = (5/12) / (7/12) = 5/7 (and 1 in the other direction)."""
+        assert dk_series.compare(PAW, K4, verbose=False)["avg_cc_l1"] == pytest.approx(5 / 7, rel=1e-15)
+        assert dk_series.compare(K4, PAW, verbose=False)["avg_cc_l1"] == pytest.approx(5 / 12, rel=1e-15)
+        assert dk_series.compare(PAW, PAW, verbose=False)["avg_cc_l1"] == 0.0
+
+    def test_compare_avg_cc_zero_for_same_average_clustering(self):
+        """Check that avg_cc_l1 is 0.0, while ddcc_l1 is not, for two graphs with the same c_avg but different
+        c(k): the bowtie (two triangles that share a node) and K4 with a fifth node joined to two of its
+        nodes both have c_avg = 13/15."""
+        bowtie = np.array([(0, 1), (0, 4), (1, 4), (2, 3), (2, 4), (3, 4)], dtype=np.int64)
+        k4_plus = np.array([(0, 1), (0, 3), (0, 4), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)], dtype=np.int64)
+        result = dk_series.compare(bowtie, k4_plus, verbose=False)
+        assert result["avg_cc_l1"] == 0.0
+        assert result["ddcc_l1"] > 0.0
+
+    def test_compare_avg_cc_keeps_a_rounding_error(self):
+        """Check that avg_cc_l1 is not rounded to 0.0 when c_avg is the same in exact arithmetic but the terms
+        cancel only up to rounding (T_k - T'_k = -1, 2, 2 for k = 2, 3, 4), and that it equals D of the d=2.1
+        rewiring for this pair (the two graphs have the same joint degree matrix)."""
+        orig = np.array([(0, 1), (0, 3), (0, 5), (0, 7), (1, 2), (1, 4), (1, 8), (2, 3), (3, 4), (3, 7),
+                         (4, 6), (4, 8), (5, 6), (5, 8), (6, 7)], dtype=np.int64)
+        rand = np.array([(0, 1), (0, 2), (0, 4), (0, 7), (1, 3), (1, 5), (1, 6), (2, 4), (3, 4), (3, 7),
+                         (3, 8), (4, 6), (5, 7), (5, 8), (6, 8)], dtype=np.int64)
+        N, deg, k_size, coeff, tri_orig = kernel_inputs(orig, avg_cc=True)
+        tri_rand = _numba_core.triangles_per_class(N, rand, deg, k_size)
+        assert jdm_counts(rand, N) == jdm_counts(orig, N)
+        assert [int(tri_orig[k]) - int(tri_rand[k]) for k in range(2, k_size)] == [-1, 2, 2]
+        assert sum(Fraction(2, k * (k - 1)) * (int(tri_orig[k]) - int(tri_rand[k])) for k in range(2, k_size)) == 0
+        avg_cc = dk_series.compare(orig, rand, verbose=False)["avg_cc_l1"]
+        assert 0.0 < avg_cc < 1e-15
+        _, dist0, _, norm, _, _, _ = _numba_core.rewiring_loop_d21(
+            N, rand, deg, tri_orig, coeff, k_size, 0, 0, 0, _numba_core.METHOD_GREEDY, -1.0, BIG)
+        assert avg_cc == dist0 / norm
+
+    def test_compare_verbose_table(self, capsys):
+        """Check the tables printed by compare() and compare_multiple() with verbose=True: one line per
+        distance, in the order of the keys, with the values aligned."""
+        dk_series.compare(PAW, K4)
+        assert capsys.readouterr().out.splitlines() == [
+            "=" * 50,
+            "  Comparison results",
+            "=" * 50,
+            "  Degree dist.  P(k)   L1 : 1.500000",
+            "  Joint deg.    P(k,l) L1 : 2.000000",
+            "  DDCC          c(k)   L1 : 1.250000  (normalized)",
+            "  Avg. clust.   c_avg  L1 : 0.714286  (normalized)",
+            "=" * 50,
+        ]
+        dk_series.compare_multiple(PAW, [K4, PAW])
+        assert capsys.readouterr().out.splitlines() == [
+            "=" * 55,
+            "  Comparison results (mean \u00b1 std over 2 samples)",
+            "=" * 55,
+            "  Degree dist.  P(k)   L1 : 0.750000 \u00b1 0.750000",
+            "  Joint deg.    P(k,l) L1 : 1.000000 \u00b1 1.000000",
+            "  DDCC          c(k)   L1 : 0.625000 \u00b1 0.625000  (normalized)",
+            "  Avg. clust.   c_avg  L1 : 0.357143 \u00b1 0.357143  (normalized)",
+            "=" * 55,
+        ]
+
     def test_compare_ddcc_zero_for_same_triangle_counts(self):
         """Check that ddcc_l1 is exactly 0.0 when every degree class has the same number of triangles."""
         out, info = dk_series.randomize(TWO_K4, d=2.5, seed=0, return_info=True)
@@ -1866,21 +2224,26 @@ class TestCompare:
         assert dk_series.compare(TWO_K4, out, verbose=False)["ddcc_l1"] == 0.0
 
     def test_compare_triangle_free(self):
-        """Check that ddcc_l1 is 0.0 between two networks without triangles."""
+        """Check that ddcc_l1 and avg_cc_l1 are 0.0 between two networks without triangles."""
         star = np.array([(0, i) for i in range(1, 10)], dtype=np.int64)
-        assert dk_series.compare(PATH10, PATH10, verbose=False)["ddcc_l1"] == 0.0
-        assert dk_series.compare(PATH10, star, verbose=False)["ddcc_l1"] == 0.0
+        for rand in (PATH10, star):
+            result = dk_series.compare(PATH10, rand, verbose=False)
+            assert result["ddcc_l1"] == 0.0
+            assert result["avg_cc_l1"] == 0.0
 
     def test_compare_triangles_only_in_randomized(self):
-        """Check that ddcc_l1 is inf when only the randomized network has triangles, and the summary in that case."""
-        paw = np.array([(0, 1), (1, 2), (0, 2), (2, 3)], dtype=np.int64)
+        """Check that ddcc_l1 and avg_cc_l1 are inf when only the randomized network has triangles, and the
+        summary in that case."""
         path = np.array([(0, 1), (1, 2), (2, 3)], dtype=np.int64)
-        assert dk_series.compare(path, paw, verbose=False)["ddcc_l1"] == math.inf
+        result = dk_series.compare(path, PAW, verbose=False)
+        assert result["ddcc_l1"] == math.inf
+        assert result["avg_cc_l1"] == math.inf
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
-            summary, _ = dk_series.compare_multiple(path, [paw, path], verbose=False)
-        assert summary["ddcc_l1"]["mean"] == math.inf
-        assert math.isnan(summary["ddcc_l1"]["std"])
+            summary, _ = dk_series.compare_multiple(path, [PAW, path], verbose=False)
+        for key in ("ddcc_l1", "avg_cc_l1"):
+            assert summary[key]["mean"] == math.inf
+            assert math.isnan(summary[key]["std"])
 
 
 # -----------------------------------------------------------------------

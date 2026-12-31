@@ -1,7 +1,7 @@
 """
 Comparison of the statistics of an original network and randomized networks.
 
-compare() and compare_multiple() measure three distances (primes denote the
+compare() and compare_multiple() measure four distances (primes denote the
 randomized network):
 
 - degree_dist_l1 = sum_k |P'(k) - P(k)|, for the degree distributions P(k).
@@ -9,6 +9,8 @@ randomized network):
   distributions P(k, l).
 - ddcc_l1 = sum_k |c'(k) - c(k)| / sum_k c(k), for the degree-dependent
   clustering coefficients c(k).
+- avg_cc_l1 = |c_avg' - c_avg| / c_avg, for the average clustering
+  coefficients c_avg.
 
 See compare() for the definitions.
 """
@@ -97,12 +99,25 @@ def _l1_jdm(jdm_orig, jdm_rand):
     return float(dist)
 
 
-def _l1_ddcc_normalized(N, orig_edges, rand_edges, deg_orig, deg_rand):
+def _triangle_counts(N, orig_edges, rand_edges, deg_orig, deg_rand):
+    """
+    Return (tri_orig, tri_rand), the numbers T_k and T'_k of triangles
+    summed over the nodes of degree k (triangles_per_class) in the original
+    and the randomized network, as int64 arrays of length
+    max(largest degree in either network) + 1.
+    """
+    k_size = int(max(deg_orig.max(), deg_rand.max())) + 1
+    tri_orig = triangles_per_class(N, orig_edges, deg_orig, k_size)
+    tri_rand = triangles_per_class(N, rand_edges, deg_rand, k_size)
+    return tri_orig, tri_rand
+
+
+def _l1_ddcc_normalized(tri_orig, tri_rand, deg_orig, deg_rand):
     """
     Relative L1 distance sum_k |c'(k) - c(k)| / sum_k c(k).
 
-    c(k) = coeff[k] * T_k, where T_k is the number of triangles summed over
-    the nodes of degree k (triangles_per_class) and
+    c(k) = coeff[k] * T_k, where T_k = tri_orig[k] is the number of
+    triangles summed over the nodes of degree k (_triangle_counts) and
     coeff[k] = 2 / (k (k - 1)) / N_k for k >= 2 with N_k > 0 (0 otherwise),
     with N_k the number of nodes of degree k; c'(k) is defined in the same
     way for the randomized network. The sums run over k >= 2 in increasing
@@ -113,9 +128,7 @@ def _l1_ddcc_normalized(N, orig_edges, rand_edges, deg_orig, deg_rand):
     triangles), return 0.0 when the numerator is also 0 (no triangles in
     either network) and inf otherwise.
     """
-    k_size = int(max(deg_orig.max(), deg_rand.max())) + 1
-    tri_orig = triangles_per_class(N, orig_edges, deg_orig, k_size)
-    tri_rand = triangles_per_class(N, rand_edges, deg_rand, k_size)
+    k_size = len(tri_orig)
     nk_orig = np.bincount(deg_orig, minlength=k_size)
     nk_rand = np.bincount(deg_rand, minlength=k_size)
     diff = 0.0
@@ -133,6 +146,43 @@ def _l1_ddcc_normalized(N, orig_edges, rand_edges, deg_orig, deg_rand):
     if norm == 0:
         return 0.0 if diff == 0 else float('inf')
     return diff / norm
+
+
+def _avg_cc_relative(tri_orig, tri_rand):
+    """
+    Relative absolute difference |c_avg' - c_avg| / c_avg of the average
+    clustering coefficients.
+
+    With w_k = 2 / (k (k - 1)) and T_k = tri_orig[k] the number of
+    triangles summed over the nodes of degree k (_triangle_counts), the
+    average clustering coefficient of a network with N nodes satisfies
+    N c_avg = sum_{k >= 2} w_k T_k, whatever its degree sequence, and
+    likewise for c_avg' with T'_k = tri_rand[k]. Both networks have the same
+    N, so the result is |s| / norm with the sums over k >= 2 in increasing
+    order
+
+        s = sum_k w_k * (T_k - T'_k),    norm = sum_k w_k * T_k,
+
+    where each integer difference T_k - T'_k is formed before it is
+    multiplied by w_k. These are the terms that the rewiring of randomize()
+    evaluates for d = 2.1. Its output has the degrees of the original
+    network, and the classes that no node has, which the rewiring skips,
+    add exact zeros here, so that the result equals its D. If norm == 0
+    (the original network has no triangles), return 0.0 when s is also 0
+    (no triangles in either network) and inf otherwise.
+    """
+    s = 0.0
+    norm = 0.0
+    for k in range(2, len(tri_orig)):
+        w = 2.0 / (k * (k - 1))
+        t_orig = int(tri_orig[k])
+        t_rand = int(tri_rand[k])
+        s += w * (t_orig - t_rand)
+        norm += w * t_orig
+    dist = abs(s)
+    if norm == 0:
+        return 0.0 if dist == 0 else float('inf')
+    return dist / norm
 
 
 def _as_edge_array(edges, name):
@@ -193,6 +243,19 @@ def compare(orig_edges, rand_edges, verbose=True):
       triangles summed over the nodes of degree k, in the same way as the
       rewiring of randomize(); for an output of randomize() with d = 1.5 or
       2.5, ddcc_l1 therefore equals info['final_distance'].
+    - avg_cc_l1 = |c_avg' - c_avg| / c_avg, the relative absolute difference
+      of the average clustering coefficients. c_avg = (1/N) sum_v c_v, where
+      c_v = 2 t_v / (k_v (k_v - 1)) is the local clustering coefficient of
+      node v, k_v is its degree, t_v is the number of triangles that
+      contain v, and c_v = 0 if k_v < 2 (networkx.average_clustering with
+      the default count_zeros=True). Both networks have the same N, so
+      avg_cc_l1 does not depend on N. Range [0, inf) if the original
+      network has triangles. If it has none (c_avg = 0), avg_cc_l1 is 0.0
+      when the randomized network has no triangles either, and inf
+      otherwise. N c_avg is computed as sum_{k >= 2} 2 T_k / (k (k - 1))
+      from the same T_k as c(k), in the same way as the rewiring of
+      randomize(); for an output of randomize() with d = 2.1, avg_cc_l1
+      therefore equals info['final_distance'].
 
     Multigraphs, such as the output of randomize() with simple=False, are
     measured with the same definitions. Degrees and P(k, l) count multi-edges
@@ -201,7 +264,7 @@ def compare(orig_edges, rand_edges, verbose=True):
     2 t / (k (k - 1)), where t is the number of triangles at the node, and a
     triangle whose three edges have multiplicities m1, m2 and m3 is counted
     m1 * m2 * m3 times. Self-loops are not part of any triangle. In a
-    multigraph, c(k) can therefore exceed 1.
+    multigraph, c(k) and c_avg can therefore exceed 1.
 
     Parameters
     ----------
@@ -210,12 +273,13 @@ def compare(orig_edges, rand_edges, verbose=True):
     rand_edges : array_like of int, shape (M', 2)
         Edges of the randomized network, with node indices 0..N-1.
     verbose : bool, optional
-        If True (default), print the three distances.
+        If True (default), print the four distances.
 
     Returns
     -------
     result : dict
-        'degree_dist_l1', 'jdm_l1' and 'ddcc_l1', as floats.
+        'degree_dist_l1', 'jdm_l1', 'ddcc_l1' and 'avg_cc_l1', in this
+        order, as floats.
 
     Raises
     ------
@@ -244,13 +308,16 @@ def compare(orig_edges, rand_edges, verbose=True):
     jdm_rand, _ = compute_jdm_normalized(rand_edges, deg_rand)
     d_jdm = _l1_jdm(jdm_orig, jdm_rand)
 
-    # --- degree-dependent clustering coefficient ---
-    d_ddcc = _l1_ddcc_normalized(N, orig_edges, rand_edges, deg_orig, deg_rand)
+    # --- degree-dependent and average clustering coefficients ---
+    tri_orig, tri_rand = _triangle_counts(N, orig_edges, rand_edges, deg_orig, deg_rand)
+    d_ddcc = _l1_ddcc_normalized(tri_orig, tri_rand, deg_orig, deg_rand)
+    d_avg_cc = _avg_cc_relative(tri_orig, tri_rand)
 
     result = {
         'degree_dist_l1': d_pk,
         'jdm_l1':         d_jdm,
         'ddcc_l1':        d_ddcc,
+        'avg_cc_l1':      d_avg_cc,
     }
 
     if verbose:
@@ -260,6 +327,7 @@ def compare(orig_edges, rand_edges, verbose=True):
         print(f"  Degree dist.  P(k)   L1 : {d_pk:.6f}")
         print(f"  Joint deg.    P(k,l) L1 : {d_jdm:.6f}")
         print(f"  DDCC          c(k)   L1 : {d_ddcc:.6f}  (normalized)")
+        print(f"  Avg. clust.   c_avg  L1 : {d_avg_cc:.6f}  (normalized)")
         print("=" * 50)
 
     return result
@@ -287,10 +355,16 @@ def compare_multiple(orig_edges, rand_edges_list, verbose=True):
       randomized network without triangles and inf for one with triangles.
       If any sample gives inf, the mean of ddcc_l1 is inf and its standard
       deviation is nan.
+    - avg_cc_l1 = |c_avg' - c_avg| / c_avg, for the average clustering
+      coefficients c_avg (c_v = 0 for the nodes of degree less than 2).
+      Range [0, inf) if the original network has triangles. If it has
+      none, avg_cc_l1 is 0.0 for a randomized network without triangles
+      and inf for one with triangles. If any sample gives inf, the mean of
+      avg_cc_l1 is inf and its standard deviation is nan.
 
     Multigraphs are measured as in compare(): multi-edges count with their
     multiplicity, a self-loop adds 2 to the degree of its node and is not
-    part of any triangle, and c(k) can exceed 1.
+    part of any triangle, and c(k) and c_avg can exceed 1.
 
     Parameters
     ----------
@@ -308,7 +382,7 @@ def compare_multiple(orig_edges, rand_edges_list, verbose=True):
     -------
     summary : dict
         summary[key] = {'mean': float, 'std': float} for each key of
-        compare(): 'degree_dist_l1', 'jdm_l1' and 'ddcc_l1'.
+        compare(): 'degree_dist_l1', 'jdm_l1', 'ddcc_l1' and 'avg_cc_l1'.
     results : list of dict
         The result of compare() for each randomized network.
 
@@ -351,6 +425,9 @@ def compare_multiple(orig_edges, rand_edges_list, verbose=True):
         print(f"  DDCC          c(k)   L1 : "
               f"{summary['ddcc_l1']['mean']:.6f} "
               f"± {summary['ddcc_l1']['std']:.6f}  (normalized)")
+        print(f"  Avg. clust.   c_avg  L1 : "
+              f"{summary['avg_cc_l1']['mean']:.6f} "
+              f"± {summary['avg_cc_l1']['std']:.6f}  (normalized)")
         print("=" * 55)
 
     return summary, results
